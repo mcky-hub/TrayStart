@@ -1,0 +1,139 @@
+//! Native icon extraction and caching.
+//!
+//! Icons are extracted once per unique target path at the size requested for
+//! the current DPI and cached as owned `HICON`s. The cache owns every handle
+//! it returns and must be destroyed on shutdown (`DestroyIcon`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::core::PCWSTR;
+
+/// UTF-16 NUL-terminated copy of a path's OsStr.
+pub fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut v: Vec<u16> = path.as_os_str().encode_wide().collect();
+    v.push(0);
+    v
+}
+
+pub fn wide_str(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+#[derive(Default)]
+pub struct IconCache {
+    apps: HashMap<PathBuf, HICON>,
+    folder: HashMap<i32, HICON>,
+}
+
+impl IconCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Owned icon for an executable, extracted at `icon_px` physical pixels.
+    pub fn icon_for(&mut self, exe: &Path, icon_px: i32) -> Option<HICON> {
+        if let Some(h) = self.apps.get(exe) {
+            return Some(*h);
+        }
+        let owned = extract_exe_icon(exe, icon_px).or_else(|| extract_sh_get_file_info(exe));
+        if let Some(h) = owned {
+            self.apps.insert(exe.to_path_buf(), h);
+        }
+        owned
+    }
+
+    /// Traditional Windows folder icon, extracted against the Windows
+    /// directory itself (which yields the generic closed-folder glyph).
+    pub fn folder_icon(&mut self, windows_dir: &Path, icon_px: i32) -> Option<HICON> {
+        if let Some(h) = self.folder.get(&icon_px) {
+            return Some(*h);
+        }
+        let wide = wide_path(windows_dir);
+        let mut shfi = SHFILEINFOW::default();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; `shfi` is a
+        // valid, correctly-sized output buffer.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut shfi as *mut SHFILEINFOW),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        let _ = icon_px; // SHGFI_LARGEICON is the SM_CXICON size; cache key kept for Phase 6 DPI::/re-extract.
+        if ok != 0 && !shfi.hIcon.is_invalid() {
+            self.folder.insert(icon_px, shfi.hIcon);
+            return Some(shfi.hIcon);
+        }
+        None
+    }
+
+    /// Destroy every owned icon exactly once. Call after the tray icon is
+    /// removed from the shell.
+    pub fn destroy_all(&mut self) {
+        for (_, h) in self.apps.drain() {
+            // SAFETY: handle came from this cache and is owned solely by it.
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+        }
+        for (_, h) in self.folder.drain() {
+            // SAFETY: same as above.
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+        }
+    }
+}
+
+fn extract_exe_icon(exe: &Path, icon_px: i32) -> Option<HICON> {
+    let wide = wide_path(exe);
+    let mut large = HICON::default();
+    // SAFETY: path is NUL-terminated and borrowed for the call only;
+    // `large` is a valid out-pointer for the large icon.
+    let count = unsafe {
+        ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            Some(&mut large as *mut HICON),
+            None,
+            1,
+        )
+    };
+    let _ = icon_px; // ExtractIconExW returns the largest available size; DrawIconEx scales. Exact-size extraction is a Phase 6 refinement.
+    if count >= 1 && !large.is_invalid() {
+        Some(large)
+    } else {
+        None
+    }
+}
+
+fn extract_sh_get_file_info(path: &Path) -> Option<HICON> {
+    let wide = wide_path(path);
+    let mut shfi = SHFILEINFOW::default();
+    // SAFETY: see folder_icon.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi as *mut SHFILEINFOW),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if ok != 0 && !shfi.hIcon.is_invalid() {
+        Some(shfi.hIcon)
+    } else {
+        None
+    }
+}

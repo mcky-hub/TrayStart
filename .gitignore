@@ -1,0 +1,4 @@
+# Rust build output
+/target/
+
+# Note: Cargo.lock is intentionally committed for reproducible builds.

@@ -1,0 +1,601 @@
+//! Application shell: hidden message-only window, tray icon, message loop,
+//! owner-draw handlers, and popup display.
+//!
+//! All COM/Win32 work happens on the single UI thread that owns the hidden
+//! window. `wnd_proc` is the only `extern "system"` boundary and is wrapped
+//! in `catch_unwind` so no panic can cross into native code.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::ptr::NonNull;
+
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+use windows::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, GetDC, GetMonitorInfoW,
+    GetStockObject, GetSysColor, GetSysColorBrush, GetTextExtentPoint32W, MONITORINFO,
+    MonitorFromPoint, ReleaseDC, SYSTEM_FONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DispatchMessageW, DrawIconEx,
+    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK,
+    MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
+    WM_DRAWITEM, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+};
+use windows::core::{PCWSTR, PWSTR, w};
+
+use crate::error::{AppError, Result};
+use crate::icons::{IconCache, wide_str};
+use crate::launch;
+use crate::launcher::{ItemRecord, ROW_LOGICAL_PX, build_menu, placement_for_point, scale};
+use crate::model::{MenuNode, hardcoded_model};
+
+pub const WM_TRAYICON_MSG: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_CMD_EDITOR: u32 = 9001;
+const TRAY_CMD_SETTINGS: u32 = 9002;
+const TRAY_CMD_ABOUT: u32 = 9003;
+const TRAY_CMD_EXIT: u32 = 9004;
+const CLASS_NAME: PCWSTR = w!("TrayStartHiddenWindow");
+const MUTEX_NAME: PCWSTR = w!("Local\\TrayStart.SingleInstance");
+
+pub struct App {
+    hwnd: HWND,
+    nid: NOTIFYICONDATAW,
+    mutex: HANDLE,
+    model: Vec<MenuNode>,
+    icons: IconCache,
+    windows_dir: PathBuf,
+    dpi: u32,
+    taskbar_created: u32,
+    // Boxed so record addresses stay stable while menu dwItemData pointers
+    // to them are built (Vec reallocations must not move pointees).
+    #[allow(clippy::vec_box)]
+    current_records: Vec<Box<ItemRecord>>,
+    com_initialized: bool,
+}
+
+/// Entry point. Returns `Ok` on clean exit and when another instance is
+/// already running.
+pub fn run() -> Result<()> {
+    // Per-monitor DPI awareness V2, before any window exists.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    // Single-instance enforcement.
+    // SAFETY: name is a static NUL-terminated wide string.
+    let mutex = unsafe { CreateMutexW(None, false, MUTEX_NAME) }?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: handle returned above is ours.
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        return Ok(());
+    }
+
+    // STA COM for shell APIs used during the session.
+    // SAFETY: called once on the UI thread before any other COM use.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let com_initialized = hr.is_ok();
+
+    let windows_dir = windows_dir();
+    let model = hardcoded_model(&windows_dir);
+
+    let hinstance = HINSTANCE(
+        unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map_err(AppError::from)?
+            .0,
+    );
+
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: CLASS_NAME,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is fully initialised and borrowed only for the call.
+    let atom = unsafe { RegisterClassW(&wc) };
+    if atom == 0 {
+        if com_initialized {
+            unsafe { CoUninitialize() };
+        }
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        return Err(AppError::Message("RegisterClassW failed".into()));
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS_NAME,
+            w!("TrayStart"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            None,
+        )
+    }?;
+
+    let mut icons = IconCache::new();
+    let tray_icon_path = windows_dir.join("System32").join("notepad.exe");
+    let tray_icon = icons.icon_for(&tray_icon_path, 32).unwrap_or_default();
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAYICON_MSG,
+        hIcon: tray_icon,
+        ..Default::default()
+    };
+    for (i, u) in "TrayStart".encode_utf16().enumerate() {
+        nid.szTip[i] = u;
+    }
+
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+
+    let app = Box::new(App {
+        hwnd,
+        nid,
+        mutex,
+        model,
+        icons,
+        windows_dir,
+        dpi: 96,
+        taskbar_created,
+        current_records: Vec::new(),
+        com_initialized,
+    });
+    let app_ptr = Box::into_raw(app);
+
+    // Associate the App with the hidden window before the loop starts, so
+    // no tray callback can arrive before the pointer is installed.
+    let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize) };
+
+    // SAFETY: app_ptr points at the live App for the duration of the loop.
+    let app_ref = unsafe { &*app_ptr };
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &app_ref.nid) };
+    if !added.as_bool() {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        let _ = unsafe { Box::from_raw(app_ptr) };
+        // Fields dropped here own nothing yet except mutex/icons (empty);
+        // close the mutex explicitly because App has no Drop impl in Phase 1.
+        return Err(AppError::Message(
+            "Shell_NotifyIconW(NIM_ADD) failed".into(),
+        ));
+    }
+
+    message_loop();
+
+    // Clean shutdown, in ownership order: tray icon, cached GDI icons,
+    // the leaked App box, the mutex handle, then COM.
+    // SAFETY: app_ptr is still the live App.
+    let app_ref = unsafe { &*app_ptr };
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &app_ref.nid) };
+    // SAFETY: same as above; no other thread touches the App.
+    let mut app_owned = unsafe { Box::from_raw(app_ptr) };
+    app_owned.icons.destroy_all();
+    let mutex = app_owned.mutex;
+    let com_initialized = app_owned.com_initialized;
+    drop(app_owned);
+    // SAFETY: mutex handle from CreateMutexW is owned by us.
+    unsafe {
+        let _ = CloseHandle(mutex);
+    }
+    if com_initialized {
+        // SAFETY: balanced with the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+    Ok(())
+}
+
+fn windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn message_loop() {
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: `msg` is a valid out-parameter; standard pump.
+        let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if got.0 == 0 || got.0 == -1 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: hwnd/wparam/lparam originate from the native dispatcher.
+        unsafe { dispatch(hwnd, msg, wparam, lparam) }
+    }));
+    result.unwrap_or(LRESULT(0))
+}
+
+unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if ptr == 0 {
+        if msg == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: pointer installed by run() and valid until after the loop.
+    let app = unsafe { &mut *(ptr as *mut App) };
+    app.handle_message(hwnd, msg, wparam, lparam)
+}
+
+impl App {
+    fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if self.taskbar_created != 0 && msg == self.taskbar_created {
+            // Explorer restarted: re-add the tray icon.
+            let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &self.nid) };
+            return LRESULT(0);
+        }
+        match msg {
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            WM_MEASUREITEM => {
+                self.on_measure(lparam.0 as *mut MEASUREITEMSTRUCT);
+                LRESULT(1)
+            }
+            WM_DRAWITEM => {
+                self.on_draw(lparam.0 as *const DRAWITEMSTRUCT);
+                LRESULT(1)
+            }
+            x if x == WM_TRAYICON_MSG => {
+                self.on_tray_event(lparam);
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn on_tray_event(&mut self, lparam: LPARAM) {
+        let event = (lparam.0 & 0xFFFF) as u32;
+        match event {
+            x if x == WM_LBUTTONUP => self.show_launcher(),
+            x if x == WM_RBUTTONUP => self.show_tray_menu(),
+            _ => {}
+        }
+    }
+
+    fn refresh_dpi(&mut self) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        if dpi != 0 {
+            self.dpi = dpi;
+        }
+    }
+
+    fn show_launcher(&mut self) {
+        self.refresh_dpi();
+        self.current_records.clear();
+        let mut actions: HashMap<u32, PathBuf> = HashMap::new();
+
+        let root = match build_menu(
+            &self.model,
+            &mut self.icons,
+            &self.windows_dir,
+            self.dpi,
+            &mut self.current_records,
+            &mut actions,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                self.current_records.clear();
+                show_error(self.hwnd, &format!("Failed to build launcher menu:\n{e}"));
+                return;
+            }
+        };
+
+        let (x, y, flags) = self.popup_placement();
+        // Tray-menu idiom: foreground the owner so the popup dismisses
+        // correctly on outside clicks.
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        // SAFETY: root is a live popup menu; records/actions outlive the call.
+        let ret = unsafe { TrackPopupMenuEx(root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+        // DestroyMenu on the root destroys all submenus.
+        let _ = unsafe { DestroyMenu(root) };
+        self.current_records.clear();
+
+        let cmd = ret.0 as u32;
+        if cmd != 0
+            && let Some(exe) = actions.get(&cmd)
+            && let Err(e) = launch::launch(exe, self.hwnd)
+        {
+            show_error(
+                self.hwnd,
+                &format!("Failed to launch:\n{}\n\n{e}", exe.display()),
+            );
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        let menu = match unsafe { windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() } {
+            Ok(m) => m,
+            Err(e) => {
+                show_error(self.hwnd, &format!("Failed to create tray menu:\n{e}"));
+                return;
+            }
+        };
+
+        struct Item {
+            label: &'static str,
+            id: u32,
+            disabled: bool,
+        }
+        let items = [
+            Item {
+                label: "Shortcut Editor",
+                id: TRAY_CMD_EDITOR,
+                disabled: true,
+            },
+            Item {
+                label: "Settings",
+                id: TRAY_CMD_SETTINGS,
+                disabled: true,
+            },
+            Item {
+                label: "About",
+                id: TRAY_CMD_ABOUT,
+                disabled: true,
+            },
+            Item {
+                label: "Exit",
+                id: TRAY_CMD_EXIT,
+                disabled: false,
+            },
+        ];
+        let mut buffers: Vec<Vec<u16>> = Vec::new();
+        let mut ok = true;
+        for item in &items {
+            let mut buf = wide_str(item.label);
+            let len = buf.len() as u32 - 1;
+            buffers.push(std::mem::take(&mut buf));
+            let buf = buffers.last().unwrap();
+            let mut state = MENU_ITEM_STATE(0);
+            if item.disabled {
+                state |= MFS_DISABLED | MFS_GRAYED;
+            }
+            let mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA,
+                fType: MFT_STRING,
+                fState: state,
+                wID: item.id,
+                hSubMenu: Default::default(),
+                hbmpChecked: Default::default(),
+                hbmpUnchecked: Default::default(),
+                dwItemData: 0,
+                dwTypeData: PWSTR(buf.as_ptr() as *mut u16),
+                cch: len,
+                hbmpItem: Default::default(),
+            };
+            // SAFETY: `buf` is owned by `buffers` and outlives the call;
+            // `mii` is fully initialised.
+            if unsafe {
+                windows::Win32::UI::WindowsAndMessaging::InsertMenuItemW(menu, 0, true, &mii)
+            }
+            .is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+
+        let (x, y, flags) = self.popup_placement();
+        let mut cmd: u32 = 0;
+        if ok {
+            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+            // SAFETY: menu is live; buffers outlive the call.
+            let ret =
+                unsafe { TrackPopupMenuEx(menu, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+            cmd = ret.0 as u32;
+        }
+        let _ = unsafe { DestroyMenu(menu) };
+
+        if cmd == TRAY_CMD_EXIT {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    fn popup_placement(&self) -> (i32, i32, u32) {
+        let mut point = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut point) };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x + 800,
+                bottom: point.y + 600,
+            }
+        };
+        let p = placement_for_point(point, work, self.dpi);
+        (p.x, p.y, p.flags)
+    }
+
+    fn record_for(&self, data: usize) -> Option<&ItemRecord> {
+        self.current_records
+            .iter()
+            .find(|b| std::ptr::addr_of!(**b) as usize == data)
+            .map(|b| &**b)
+    }
+
+    fn on_measure(&self, mis: *mut MEASUREITEMSTRUCT) {
+        if mis.is_null() {
+            return;
+        }
+        // SAFETY: the system hands us a valid MEASUREITEMSTRUCT for the call.
+        let mis = unsafe { &mut *mis };
+        let row_h = scale(ROW_LOGICAL_PX, self.dpi) as u32;
+        mis.itemHeight = row_h;
+        let record = self.record_for(mis.itemData);
+        let text_w = match record {
+            Some(r) => self.measure_text_width(&r.text),
+            None => scale(220, self.dpi),
+        };
+        let icon_px = scale(crate::launcher::ICON_LOGICAL_PX, self.dpi);
+        let mut width =
+            scale(10, self.dpi) + icon_px + scale(8, self.dpi) + text_w + scale(12, self.dpi);
+        if record.is_some_and(|r| r.is_category) {
+            width += scale(24, self.dpi);
+        }
+        width = width.clamp(scale(240, self.dpi), scale(640, self.dpi));
+        mis.itemWidth = width as u32;
+    }
+
+    fn measure_text_width(&self, text: &str) -> i32 {
+        // SAFETY: DC and stock font are released/deselected before return.
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            if dc.is_invalid() {
+                return scale(160, self.dpi);
+            }
+            let font = GetStockObject(SYSTEM_FONT);
+            let old = SelectObject(dc, font);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.hwnd), dc);
+            size.cx
+        }
+    }
+
+    fn on_draw(&self, dis: *const DRAWITEMSTRUCT) {
+        if dis.is_null() {
+            return;
+        }
+        // SAFETY: the system hands us a valid DRAWITEMSTRUCT for the call.
+        let dis = unsafe { &*dis };
+        let Some(record) = self.record_for(dis.itemData) else {
+            return;
+        };
+
+        let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
+        let bg = if selected {
+            COLOR_HIGHLIGHT
+        } else {
+            COLOR_MENU
+        };
+        let fg = if selected {
+            COLOR_HIGHLIGHTTEXT
+        } else {
+            COLOR_MENUTEXT
+        };
+
+        // SAFETY: all GDI objects used here are either borrowed from the
+        // DRAWITEMSTRUCT or stock/system objects that must not be deleted.
+        unsafe {
+            let _ = FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(bg));
+            let font = GetStockObject(SYSTEM_FONT);
+            let old = SelectObject(dis.hDC, font);
+            SetBkMode(dis.hDC, TRANSPARENT);
+            SetTextColor(dis.hDC, COLORREF(GetSysColor(fg)));
+
+            let icon_px = scale(crate::launcher::ICON_LOGICAL_PX, self.dpi);
+            let ix = dis.rcItem.left + scale(10, self.dpi);
+            let iy = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - icon_px) / 2;
+            if !record.icon.is_invalid() {
+                let _ = DrawIconEx(
+                    dis.hDC,
+                    ix,
+                    iy,
+                    record.icon,
+                    icon_px,
+                    icon_px,
+                    0,
+                    None,
+                    DI_NORMAL,
+                );
+            }
+
+            let mut text_rect = dis.rcItem;
+            text_rect.left = ix + icon_px + scale(8, self.dpi);
+            text_rect.right -= if record.is_category {
+                scale(30, self.dpi)
+            } else {
+                scale(10, self.dpi)
+            };
+            let mut wide: Vec<u16> = record.text.encode_utf16().collect();
+            DrawTextW(
+                dis.hDC,
+                &mut wide,
+                &mut text_rect as *mut RECT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            if record.is_category {
+                let mut chevron_rect = dis.rcItem;
+                chevron_rect.left = chevron_rect.right - scale(30, self.dpi);
+                let mut chevron: [u16; 1] = [0x203A]; // '›'
+                DrawTextW(
+                    dis.hDC,
+                    &mut chevron,
+                    &mut chevron_rect as *mut RECT,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            SelectObject(dis.hDC, old);
+        }
+    }
+}
+
+fn show_error(hwnd: HWND, message: &str) {
+    let text = wide_str(message);
+    // SAFETY: strings are NUL-terminated and borrowed only for the call.
+    let _ = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("TrayStart"),
+            MB_ICONERROR | MB_OK,
+        )
+    };
+}
+
+// Keep NonNull referenced for future window-association work (Phase 3+).
+#[allow(dead_code)]
+fn _assert_nonnull(_: NonNull<App>) {}
