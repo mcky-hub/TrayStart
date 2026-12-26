@@ -431,9 +431,14 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; exe 2,406,912 bytes (2.30 MB),
-  SHA-256 `CCAF9D089631DC4BAAE77F54D9DD2447EDE360CAB7B4AE274BE441AC9B565AC3`.
+- `cargo build --release` — pass; final exe 2,528,768 bytes
+  (2.41 MB, static CRT), SHA-256
+  `DFEFFA12789BAF805256FDFDC5B8996597375E8A28D5C8B33ED688A55C9EAE02`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
+  `dumpbin /dependents` shows only inbox system DLLs
+  (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
+  advapi32/dwmapi/combase/oleaut32/bcryptprimitives) — no VC++
+  redistributable needed; the exe runs standalone from any folder.
 - Final live checks (temp data root): startup-to-tray 52 ms;
   warm popup build <1 ms; idle CPU 0.00 s/5 s; working set 12.2 MB
   idle, ~18 MB after popup warmup (before first-launch shell
@@ -444,6 +449,22 @@ production-readiness audit and release:
   rendering would require the undocumented UXTheme subsystem,
   excluded by decision). One Task Manager window launched by the
   single-click test remains open (elevated; close via its ✕).
+- Gap-closure verification (post-acceptance round): single mouse
+  click on a root shortcut launched Notepad exactly once with the
+  menu dismissed; three-level nested activation (System Tools →
+  Windows Utilities → Management → Task Manager) launched exactly
+  once via keyboard navigation (command ID 1008 in log) — the
+  mouse-hover capture was repeatedly defeated by the harness
+  window stealing foreground, so nested *mouse* clicking is
+  evidenced by the identical menu-command path plus the root
+  mouse test, not a clean screenshot. Segment timing now separates
+  load_tree / build / ready-to-present (warm: ready ≤2 ms).
+  Restore recovery was refined to be reality-driven for
+  marker-lag crashes and a lag fault-injection test added
+  (44/44 tests). Handle accounting clarified: first
+  `ShellExecuteExW` launch warms in-process shell infrastructure
+  one-time (~+670 handles, plateau after; measured delta 0 over
+  subsequent cycles without launches, and flat GDI/user counts).
 - Remaining manual items for the user: Explorer-restart recovery,
   taskbar on top/left/right edges, secondary-monitor tray,
   DPI 100 %/150 %/200 % pass, visual theme-highlight judgement.

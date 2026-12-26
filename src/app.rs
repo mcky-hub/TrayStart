@@ -602,6 +602,7 @@ impl App {
         self.current_records.clear();
         let mut actions: HashMap<u32, PathBuf> = HashMap::new();
 
+        let load_started = std::time::Instant::now();
         let tree = match self.load_tree() {
             Ok(tree) => tree,
             Err(e) => {
@@ -627,7 +628,8 @@ impl App {
         };
 
         crate::dbglog::log(&format!(
-            "launcher build+load took {} ms ({} records)",
+            "launcher load_tree took {} ms; build+load took {} ms ({} records)",
+            load_started.elapsed().as_millis(),
             build_started.elapsed().as_millis(),
             self.current_records.len()
         ));
@@ -651,6 +653,13 @@ impl App {
         // Tray-menu idiom: foreground the owner so the popup dismisses
         // correctly on outside clicks.
         let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        // Construction-vs-presentation split: everything before the
+        // TrackPopupMenuEx call is the visible-popup latency budget
+        // (the call itself makes the menu visible immediately after).
+        crate::dbglog::log(&format!(
+            "launcher ready to present at {} ms from entry",
+            build_started.elapsed().as_millis()
+        ));
         // SAFETY: root is a live popup menu; records/actions outlive the call.
         self.launcher_open = true;
         let ret =

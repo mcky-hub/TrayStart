@@ -1,0 +1,4 @@
+# Ship a standalone executable: static CRT so the only runtime
+# dependencies are inbox Windows system DLLs (no VC++ redistributable).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

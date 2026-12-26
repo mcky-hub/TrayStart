@@ -497,13 +497,16 @@ pub fn recover_interrupted(paths: &AppPaths) -> Result<usize> {
                     actions += 1;
                 }
             }
-        } else if marker.phase >= 5 {
-            // New DB already in place, integrity not yet confirmed.
+        } else if !tmp_db.is_file() {
+            // Staged DB was consumed (swap reached the DB rename) or
+            // staging never produced one. Reality check beats the
+            // marker phase (which can lag one step behind a crash):
+            // a valid DB in place is kept (forward-complete, or a
+            // no-op if the swap never started); a corrupt one is
+            // rolled back from the safety copies when they exist.
             if db_integrity_ok(&paths.db_file) {
-                // Forward-complete: keep new data, safety dir stays as
-                // an ordinary backup. Nothing to move.
-            } else {
-                // Roll back both from safety copies.
+                // Keep current DB; safety dir stays as an ordinary backup.
+            } else if have_safety_db {
                 if shortcuts_now {
                     move_to_orphans(paths, &paths.shortcuts_dir)?;
                     actions += 1;
@@ -514,10 +517,8 @@ pub fn recover_interrupted(paths: &AppPaths) -> Result<usize> {
                 }
                 move_to_orphans(paths, &paths.db_file)?;
                 actions += 1;
-                if have_safety_db {
-                    std::fs::rename(&safety_db, &paths.db_file)?;
-                    actions += 1;
-                }
+                std::fs::rename(&safety_db, &paths.db_file)?;
+                actions += 1;
             }
         } else {
             // Swap incomplete (phases 1-4): roll shortcuts back if the
@@ -1144,6 +1145,32 @@ mod tests {
         assert_eq!(db_origin(&paths.db_file).as_deref(), Some("new"));
         assert!(paths.shortcuts_dir.join("new.lnk").exists());
         assert!(!paths.root.join(RESTORE_MARKER).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_marker_lag_after_db_swap_completes_forward() {
+        // Crash after the DB rename but before the marker rewrite:
+        // marker still says phase 3, yet the new DB is already in
+        // place and the staged file was consumed. Reality (no tmp DB,
+        // valid integrity) must win over the lagging phase value.
+        let (root, paths, db) = setup("lag");
+        drop(db);
+        let safety = safety_dir(&paths);
+        std::fs::create_dir_all(&safety).unwrap();
+        std::fs::rename(&paths.shortcuts_dir, safety.join(PRE_RESTORE_SHORTCUTS)).unwrap();
+        std::fs::create_dir_all(&paths.shortcuts_dir).unwrap();
+        write_file(&paths.shortcuts_dir.join("new.lnk"), "new");
+        std::fs::rename(&paths.db_file, safety.join("launcher.db")).unwrap();
+        tagged_db(paths.root.join(RESTORE_TMP_DB).as_path(), "new");
+        std::fs::rename(paths.root.join(RESTORE_TMP_DB), &paths.db_file).unwrap();
+        marker(&paths, 3); // lagging phase on purpose
+        recover_interrupted(&paths).unwrap();
+        assert_eq!(db_origin(&paths.db_file).as_deref(), Some("new"));
+        assert!(paths.shortcuts_dir.join("new.lnk").exists());
+        assert!(!paths.root.join(RESTORE_MARKER).exists());
+        let again = recover_interrupted(&paths).unwrap();
+        assert_eq!(again, 0, "recovery must be idempotent");
         let _ = std::fs::remove_dir_all(root);
     }
 
