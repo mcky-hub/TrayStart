@@ -1357,7 +1357,7 @@ impl App {
         }
     }
 
-    fn edit_shortcut_props(&mut self, shortcut_id: i64) {
+    pub(crate) fn edit_shortcut_props(&mut self, shortcut_id: i64) {
         let row = match self.db.get_shortcut(shortcut_id) {
             Ok(Some(r)) => r,
             _ => return,
@@ -1384,9 +1384,11 @@ impl App {
         let m = scale(10, dpi);
         let row_h = scale(24, dpi);
         let gap = scale(6, dpi);
-        let label_w = scale(110, dpi);
+        // 150 logical px fits "Working directory:" on one line; the
+        // 110px column wrapped/clipped it in the dialog font.
+        let label_w = scale(150, dpi);
         let edit_x = m + label_w + gap;
-        let edit_w = scale(330, dpi);
+        let edit_w = scale(364, dpi);
 
         self.dialog_label(
             dlg,
@@ -1432,18 +1434,18 @@ impl App {
             RECT {
                 left: edit_x,
                 top: y2,
-                right: edit_x + edit_w - scale(70, dpi),
+                right: edit_x + edit_w - scale(82, dpi),
                 bottom: y2 + row_h,
             },
         );
         let target_browse = create_child(
             dlg,
             w!("BUTTON"),
-            "Browse…",
+            "Browse...",
             WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
             IDC_BROWSE_TARGET,
             RECT {
-                left: edit_x + edit_w - scale(64, dpi),
+                left: edit_x + edit_w - scale(76, dpi),
                 top: y2,
                 right: edit_x + edit_w,
                 bottom: y2 + row_h,

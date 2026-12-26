@@ -75,7 +75,7 @@ Key decisions:
 - Placement is a pure function of cursor point + monitor `rcWork`
   (`TPM_WORKAREA`), detecting bottom/top taskbars; unit-tested.
 - DPI: `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` at runtime.
-  No embedded manifest yet (Phase 6/7).
+  Embedded manifest landed early in the Phase 3 icon fix (build.rs).
 - Tray icon is extracted from `notepad.exe` for the POC; the production
   embedded application icon arrives in Phase 7.
 - Single instance: named mutex `Local\TrayStart.SingleInstance`
@@ -259,7 +259,20 @@ list and breaking selection; crate constants are used now).
 Screenshot-verified: name dialog buttons fully visible, Move To list
 shows (Root) selected with correct hierarchy order inside the frame.
 Release exe SHA-256
-`8B8579EE43EBEC0AF508901433CE1F7FE389975437C359E0E861244E0F3D80F7`.
+`8B8579EE43EBEC0AF508901433CE1F7FE389975437C359E0E861244E0F3D80F7`
+(superseded below).
+
+Second cosmetic fix round (same user test): black backgrounds behind
+tree/list folder icons were Common Controls v5 fallback rendering
+(no manifest in the exe). The manifest is now embedded at build time
+via `build.rs` + `embed-manifest` (Common Controls 6.0.0.0,
+permonitorv2 DPI, Win10 supportedOS, asInvoker — verified with
+`mt.exe -dump`); folder/app icons render transparent again and
+controls use v6. Shortcut Properties: label column widened
+(110→150 logical) so "Working directory:" fits one line, Browse
+button widened with ASCII `...`. Screenshot-verified at 125% DPI:
+transparent icons, one-line label, clean Browse button. Release exe
+SHA-256 `0C69BD6DC4743D64C368AF765EBC85B80B96C6514580A6EF7503C915C08C9A8F`.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
@@ -274,7 +287,9 @@ Explorer-restart recovery, repeated open/close resource growth.
   (approved in Phase 3): use Move To…, Up/Down, and Ctrl+Up/Down.
   External Explorer file drag-and-drop is supported.
 - Shortcut Editor / Settings / About tray items are disabled placeholders.
-- No embedded manifest or application icon resource yet.
+- Application icon resource not yet embedded (manifest is embedded
+  since the Phase 3 icon fix; the icon resource itself arrives in
+  Phase 7).
 - Single-click category expansion is native hover behaviour (to be
   judged against the screenshot during manual testing — gate item).
 - Icon cache is keyed by path at first-use DPI; DPI-change refresh is

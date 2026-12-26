@@ -280,6 +280,16 @@ pub fn run() -> Result<()> {
             // SAFETY: same as above.
             unsafe { &mut *app_ptr }.open_editor();
         }
+        Some("props") => {
+            // SAFETY: same as above.
+            let app = unsafe { &mut *app_ptr };
+            app.open_editor();
+            if let Ok(shortcuts) = app.db.load_shortcuts()
+                && let Some(first) = shortcuts.first()
+            {
+                app.edit_shortcut_props(first.id);
+            }
+        }
         _ => {}
     }
 
