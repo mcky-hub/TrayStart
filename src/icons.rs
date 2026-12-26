@@ -53,6 +53,23 @@ impl IconCache {
         owned
     }
 
+    /// Drop any cached icon for `path` (e.g. after its target changed),
+    /// destroying the owned `HICON`.
+    pub fn invalidate(&mut self, path: &Path) {
+        if let Some(h) = self.apps.remove(path) {
+            // SAFETY: handle is owned solely by this cache.
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+        }
+    }
+
+    /// Extract an icon without caching; the caller owns the returned
+    /// `HICON` and must destroy it. Used for small editor imagelist icons.
+    pub fn icon_small_owned(&self, path: &Path, icon_px: i32) -> Option<HICON> {
+        self.extract_uncached(path, icon_px)
+    }
+
     fn extract_uncached(&self, path: &Path, icon_px: i32) -> Option<HICON> {
         let is_lnk = path
             .extension()

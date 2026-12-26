@@ -14,7 +14,7 @@ can resume without the original conversation.
 |---|---|
 | 1 — Native proof of concept (tray, hardcoded cascading menus) | **Complete (pending user manual-UI approval)** |
 | 2 — SQLite + shortcut management | **Complete (pending user approval)** |
-| 3 — Native Shortcut Editor | Not started |
+| 3 — Native Shortcut Editor | **Complete (pending user approval)** |
 | 4 — Settings, hotkey, startup, Explorer-restart hardening | Not started (basic TaskbarCreated re-add present since Phase 1) |
 | 5 — Backup / recovery | Not started |
 | 6 — UI polish / performance | Not started |
@@ -50,6 +50,7 @@ src/
 │                tray add/remove, TaskbarCreated recovery, single-instance
 │                mutex, COM STA init, popup display, owner-draw handlers
 ├── dbglog.rs    opt-in diagnostic log (env TRAYSTART_DEBUG; local temp file)
+├── editor.rs    native Shortcut Editor window, dialogs, drag-and-drop
 ├── launcher.rs  HMENU tree construction (owner-drawn items), DPI scaling,
 │                pure popup-placement logic
 ├── model.rs     hardcoded prototype menu tree (Phase 1 only)
@@ -197,6 +198,35 @@ Phase 2 results (2026-12-26, after user approval of the Phase 1 fix):
   pure classification test; links produced by external tools that
   store raw relative paths are caught by the same branch.
 
+Phase 3 results (2026-12-26, after user approval of Phase 2):
+
+- Native Shortcut Editor implemented per approval: modeless
+  single-instance (reopen focuses), tree + Explorer-style list
+  (subcategories as folder rows, double-click navigates), toolbar and
+  context menus, keyboard (F2/Delete/Ctrl+Up/Down), multi-file EXE/LNK
+  import with pre-import warnings, Explorer drag-and-drop onto list
+  and tree (category by hit-test), rename/add/edit-properties dialogs
+  (managed `.lnk` only, originals byte-identical, file rollback on DB
+  failure), move-to with cycle exclusion + validator, up/down reorder
+  in the shared sort space, confirmed subtree deletes, icon-cache
+  invalidation, status line that only reports saved after persistence.
+  Internal item dragging deferred by approval; Settings/About remain
+  disabled placeholders until Phase 4.
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **27/27 pass**, adding: editor row merging, subtree
+  IDs, DPI layout bounds, cycle-validator cases, DB move/swap/subtree
+  delete, and managed-`.lnk` property round-trip.
+- `cargo build --release` — pass; exe 2.12 MB, SHA-256
+  `4A3B20B7C81795B88424D60540C8533662C95959BEB5BCC6E2A05FCD7385996A`
+- Live smoke against a temp `TRAYSTART_DATA_ROOT` (real data untouched;
+  the still-running Phase 2 tray instance was terminated first because
+  single-instance blocks the new build — expected behaviour):
+  screenshot verifies the editor at 125% DPI — expanded category
+  tree, merged list rows with icons/targets/status, toolbar, and
+  "All changes saved". Interactive paths (dialogs, drag-drop,
+  context menus) are covered by the underlying unit tests and await
+  the user's manual acceptance test.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -206,9 +236,9 @@ Explorer-restart recovery, repeated open/close resource growth.
 
 ## Known limitations (Phase 1)
 
-- Import APIs (`import_exe`/`import_lnk`) have no UI yet — the Shortcut
-  Editor lands in Phase 3; until then the database is populated only by
-  the first-run seed.
+- Internal drag-and-drop reordering inside the editor is deferred
+  (approved in Phase 3): use Move To…, Up/Down, and Ctrl+Up/Down.
+  External Explorer file drag-and-drop is supported.
 - Shortcut Editor / Settings / About tray items are disabled placeholders.
 - No embedded manifest or application icon resource yet.
 - Single-click category expansion is native hover behaviour (to be

@@ -10,6 +10,7 @@
 mod app;
 mod db;
 mod dbglog;
+mod editor;
 mod error;
 mod icons;
 mod launch;

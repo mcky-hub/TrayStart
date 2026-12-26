@@ -52,6 +52,12 @@ pub struct CategoryRow {
     pub sort_order: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    Category,
+    Shortcut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutRow {
     pub id: i64,
@@ -265,6 +271,196 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_category(&self, id: i64) -> Result<Option<CategoryRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, name, parent_id, sort_order FROM categories WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(CategoryRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        sort_order: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_shortcut(&self, id: i64) -> Result<Option<ShortcutRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, category_id, display_name, lnk_filename, sort_order \
+                 FROM shortcuts WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(ShortcutRow {
+                        id: r.get(0)?,
+                        category_id: r.get(1)?,
+                        display_name: r.get(2)?,
+                        lnk_filename: r.get(3)?,
+                        sort_order: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_category_name(&self, id: i64, name: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE categories SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        if changed != 1 {
+            return Err(AppError::Message(format!("category {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn update_shortcut_display(&self, id: i64, display_name: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE shortcuts SET display_name = ?1 WHERE id = ?2",
+            params![display_name, id],
+        )?;
+        if changed != 1 {
+            return Err(AppError::Message(format!("shortcut {id} not found")));
+        }
+        Ok(())
+    }
+
+    /// Parent scope of a node (None = root).
+    pub fn parent_of(&self, kind: NodeKind, id: i64) -> Result<Option<i64>> {
+        match kind {
+            NodeKind::Category => Ok(self
+                .get_category(id)?
+                .ok_or_else(|| AppError::Message(format!("category {id} not found")))?
+                .parent_id),
+            NodeKind::Shortcut => Ok(self
+                .get_shortcut(id)?
+                .ok_or_else(|| AppError::Message(format!("shortcut {id} not found")))?
+                .category_id),
+        }
+    }
+
+    /// Merged (kind, id) entries of one scope in display order.
+    fn merged_scope(
+        &self,
+        categories: &[CategoryRow],
+        shortcuts: &[ShortcutRow],
+        parent: Option<i64>,
+    ) -> Vec<(NodeKind, i64)> {
+        let mut entries: Vec<(i64, u8, i64, NodeKind)> = Vec::new();
+        for s in shortcuts.iter().filter(|s| s.category_id == parent) {
+            entries.push((s.sort_order, 0, s.id, NodeKind::Shortcut));
+        }
+        for c in categories.iter().filter(|c| c.parent_id == parent) {
+            entries.push((c.sort_order, 1, c.id, NodeKind::Category));
+        }
+        entries.sort_by_key(|e| (e.0, e.1, e.2));
+        entries
+            .into_iter()
+            .map(|(_, _, id, kind)| (kind, id))
+            .collect()
+    }
+
+    /// Swap a node's position with its neighbour in the merged scope
+    /// order. Normalizes the scope's sort values to 0..n-1 in the same
+    /// transaction. Returns Ok(false) when already at the edge.
+    pub fn swap_with_neighbor(&mut self, kind: NodeKind, id: i64, up: bool) -> Result<bool> {
+        let parent = self.parent_of(kind, id)?;
+        let categories = self.load_categories()?;
+        let shortcuts = self.load_shortcuts()?;
+        let mut entries = self.merged_scope(&categories, &shortcuts, parent);
+        let Some(index) = entries.iter().position(|(k, i)| *k == kind && *i == id) else {
+            return Err(AppError::Message("node not found in its scope".into()));
+        };
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < entries.len()).then_some(index + 1)
+        };
+        let Some(other) = other else { return Ok(false) };
+        entries.swap(index, other);
+
+        let tx = self.conn.transaction()?;
+        for (position, (k, node_id)) in entries.iter().enumerate() {
+            let sql = match k {
+                NodeKind::Category => "UPDATE categories SET sort_order = ?1 WHERE id = ?2",
+                NodeKind::Shortcut => "UPDATE shortcuts SET sort_order = ?1 WHERE id = ?2",
+            };
+            tx.execute(sql, params![position as i64, node_id])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Move a node to the end of another scope (None = root).
+    pub fn move_to_scope(&self, kind: NodeKind, id: i64, new_parent: Option<i64>) -> Result<()> {
+        let order = self.next_order_in_scope(new_parent)?;
+        let sql = match kind {
+            NodeKind::Category => {
+                "UPDATE categories SET parent_id = ?1, sort_order = ?2 WHERE id = ?3"
+            }
+            NodeKind::Shortcut => {
+                "UPDATE shortcuts SET category_id = ?1, sort_order = ?2 WHERE id = ?3"
+            }
+        };
+        let changed = self.conn.execute(sql, params![new_parent, order, id])?;
+        if changed != 1 {
+            return Err(AppError::Message("node not found while moving".into()));
+        }
+        Ok(())
+    }
+
+    /// Delete a category and its whole subtree in one transaction
+    /// (shortcuts first, then categories leaf-up so RESTRICT holds).
+    /// Returns the managed `.lnk` filenames the caller should remove
+    /// from disk *after* this succeeds; failures there are reconciled
+    /// on the next startup.
+    pub fn delete_category_subtree(&mut self, root_id: i64) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let subtree: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE subtree(id, depth) AS (\
+                     SELECT id, 0 FROM categories WHERE id = ?1 \
+                     UNION ALL \
+                     SELECT c.id, s.depth + 1 FROM categories c \
+                     JOIN subtree s ON c.parent_id = s.id\
+                 ) SELECT id, depth FROM subtree ORDER BY depth DESC",
+            )?;
+            stmt.query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if subtree.is_empty() {
+            return Err(AppError::Message(format!("category {root_id} not found")));
+        }
+        let mut filenames: Vec<String> = Vec::new();
+        for (cat_id, _) in &subtree {
+            let names: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT lnk_filename FROM shortcuts WHERE category_id = ?1")?;
+                stmt.query_map(params![cat_id], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            filenames.extend(names);
+            tx.execute(
+                "DELETE FROM shortcuts WHERE category_id = ?1",
+                params![cat_id],
+            )?;
+        }
+        // Leaf-first order (depth DESC) keeps RESTRICT satisfied.
+        for (cat_id, _) in &subtree {
+            tx.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])?;
+        }
+        tx.commit()?;
+        Ok(filenames)
+    }
+
     /// Apply the first-run seed as ONE transaction, including the seeded
     /// flag. Managed `.lnk` files are created by the caller beforehand;
     /// on any failure here the caller deletes those files.
@@ -430,6 +626,70 @@ mod tests {
         }
         // Never silently reset or overwrite.
         assert_eq!(std::fs::read(&file).unwrap(), garbage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn editor_operations_move_swap_and_subtree_delete() {
+        let (dir, file) = temp_db("editor");
+        let mut db = Database::open(&file).unwrap();
+        db.migrate().unwrap();
+        let tools = db.insert_category("Tools", None, 1).unwrap();
+        let sub = db.insert_category("Sub", Some(tools), 0).unwrap();
+        let root_app = db.insert_shortcut(None, "RootApp", "root.lnk", 0).unwrap();
+        let deep_app = db
+            .insert_shortcut(Some(sub), "Deep", "deep.lnk", 0)
+            .unwrap();
+
+        // Renames.
+        db.update_category_name(tools, "Tooling").unwrap();
+        db.update_shortcut_display(root_app, "Renamed").unwrap();
+        assert_eq!(db.get_category(tools).unwrap().unwrap().name, "Tooling");
+        assert_eq!(
+            db.get_shortcut(root_app).unwrap().unwrap().display_name,
+            "Renamed"
+        );
+        assert!(db.update_category_name(9999, "X").is_err());
+
+        // Swap root scope: initially RootApp(0) before Tooling(1);
+        // moving RootApp down puts it after the category.
+        assert!(
+            db.swap_with_neighbor(NodeKind::Shortcut, root_app, false)
+                .unwrap()
+        );
+        let cats = db.load_categories().unwrap();
+        let shorts = db.load_shortcuts().unwrap();
+        let scope = db.merged_scope(&cats, &shorts, None);
+        assert_eq!(
+            scope,
+            vec![(NodeKind::Category, tools), (NodeKind::Shortcut, root_app)]
+        );
+        // At the bottom edge now: no further move.
+        assert!(
+            !db.swap_with_neighbor(NodeKind::Shortcut, root_app, false)
+                .unwrap()
+        );
+
+        // Move deep app to root end.
+        db.move_to_scope(NodeKind::Shortcut, deep_app, None)
+            .unwrap();
+        assert_eq!(db.parent_of(NodeKind::Shortcut, deep_app).unwrap(), None);
+
+        // Subtree delete removes Tools(+Sub) and returns no filenames
+        // (Deep was moved out first, RootApp is at root).
+        let files = db.delete_category_subtree(tools).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(db.counts().unwrap(), (0, 2));
+        assert!(db.get_category(sub).unwrap().is_none());
+
+        // Subtree with shortcuts returns their filenames.
+        let holder = db.insert_category("Holder", None, 0).unwrap();
+        db.insert_shortcut(Some(holder), "Held", "held.lnk", 0)
+            .unwrap();
+        let files = db.delete_category_subtree(holder).unwrap();
+        assert_eq!(files, vec!["held.lnk".to_string()]);
+        assert_eq!(db.counts().unwrap(), (0, 2));
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -109,14 +109,24 @@ pub fn create_lnk_from_exe(exe: &Path, dest: &Path, description: Option<&str>) -
     create_lnk_with_target(&target, &working, dest, description)
 }
 
-/// Resolve the raw target path stored in a `.lnk`.
-/// Returns `Ok(None)` when the link stores no path.
-pub fn resolve_lnk_target(lnk: &Path) -> Result<Option<PathBuf>> {
+fn load_link(lnk: &Path) -> Result<IShellLinkW> {
     let link = create_shell_link()?;
     let persist: IPersistFile = link.cast()?;
     let path_w = wide_path(lnk);
     // SAFETY: NUL-terminated wide string borrowed for the call.
     unsafe { persist.Load(PCWSTR(path_w.as_ptr()), STGM_READWRITE) }?;
+    Ok(link)
+}
+
+fn buffer_to_string(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+/// Resolve the raw target path stored in a `.lnk`.
+/// Returns `Ok(None)` when the link stores no path.
+pub fn resolve_lnk_target(lnk: &Path) -> Result<Option<PathBuf>> {
+    let link = load_link(lnk)?;
     let mut buffer = vec![0u16; 32768];
     // SAFETY: buffer is valid writable storage for the call; null find-data
     // asks only for the path string.
@@ -136,6 +146,68 @@ pub fn resolve_lnk_target(lnk: &Path) -> Result<Option<PathBuf>> {
     ))))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LnkProperties {
+    pub target: Option<PathBuf>,
+    pub arguments: String,
+    pub working_dir: String,
+}
+
+/// Read target/arguments/working-directory from a `.lnk` (never executes it).
+pub fn get_lnk_properties(lnk: &Path) -> Result<LnkProperties> {
+    let link = load_link(lnk)?;
+    let mut target_buf = vec![0u16; 32768];
+    // SAFETY: buffer is valid writable storage for the call.
+    unsafe {
+        link.GetPath(
+            &mut target_buf,
+            std::ptr::null_mut::<WIN32_FIND_DATAW>(),
+            SLGP_RAWPATH,
+        )
+    }?;
+    let target_text = buffer_to_string(&target_buf);
+    let mut args_buf = vec![0u16; 4096];
+    // SAFETY: as above.
+    let _ = unsafe { link.GetArguments(&mut args_buf) };
+    let mut dir_buf = vec![0u16; 32768];
+    // SAFETY: as above.
+    let _ = unsafe { link.GetWorkingDirectory(&mut dir_buf) };
+    Ok(LnkProperties {
+        target: (!target_text.is_empty()).then(|| PathBuf::from(target_text)),
+        arguments: buffer_to_string(&args_buf),
+        working_dir: buffer_to_string(&dir_buf),
+    })
+}
+
+/// Update selected properties of a *managed* `.lnk` copy in place.
+/// Unspecified properties and all unrelated link data (icon location,
+/// description, hotkey, window state) are preserved by load/save.
+/// The file this link was copied from is never touched.
+pub fn update_lnk_properties(
+    lnk: &Path,
+    target: Option<&str>,
+    arguments: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<()> {
+    let link = load_link(lnk)?;
+    if let Some(target) = target {
+        let w = wide_path(Path::new(target));
+        // SAFETY: NUL-terminated wide string borrowed for the call.
+        unsafe { link.SetPath(PCWSTR(w.as_ptr())) }?;
+    }
+    if let Some(args) = arguments {
+        let w = crate::icons::wide_str(args);
+        // SAFETY: as above.
+        unsafe { link.SetArguments(PCWSTR(w.as_ptr())) }?;
+    }
+    if let Some(dir) = working_dir {
+        let w = wide_path(Path::new(dir));
+        // SAFETY: as above.
+        unsafe { link.SetWorkingDirectory(PCWSTR(w.as_ptr())) }?;
+    }
+    save_link(&link, lnk)
+}
+
 #[derive(Debug, Clone)]
 pub struct LnkAssessment {
     pub resolved: Option<PathBuf>,
@@ -147,7 +219,7 @@ pub struct LnkAssessment {
 /// it can be tested without fabricating exotic link files (`SetPath`
 /// absolutizes relative paths at creation time, so a genuinely relative
 /// stored target can only come from external tools).
-fn warning_for(assessment: &LnkAssessment) -> Option<String> {
+pub(crate) fn warning_for(assessment: &LnkAssessment) -> Option<String> {
     if assessment.is_relative {
         Some(format!(
             "Shortcut target is a relative path ({}) and was copied unchanged; \
@@ -674,6 +746,50 @@ mod tests {
         assert_eq!(std::fs::read(&source_lnk).unwrap(), original_bytes);
         assert_eq!(db.counts().unwrap(), (0, 1));
         drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lnk_properties_roundtrip_on_managed_copy() {
+        let (root, _paths, _db) = setup("props");
+        let exe = system_exe("notepad.exe");
+        let lnk = root.join("props-fixture.lnk");
+        create_lnk_from_exe(&exe, &lnk, Some("Props")).unwrap();
+        let before = std::fs::read(&lnk).unwrap();
+
+        let props = get_lnk_properties(&lnk).unwrap();
+        let target = props.target.clone().expect("target present");
+        assert!(
+            target
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&exe.to_string_lossy())
+        );
+
+        update_lnk_properties(
+            &lnk,
+            None,
+            Some("--flag value"),
+            Some(&root.to_string_lossy()),
+        )
+        .unwrap();
+        let after = get_lnk_properties(&lnk).unwrap();
+        assert_eq!(after.arguments, "--flag value");
+        assert!(
+            after
+                .working_dir
+                .eq_ignore_ascii_case(&root.to_string_lossy())
+        );
+        // Target retained when not specified.
+        assert!(
+            after
+                .target
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&exe.to_string_lossy())
+        );
+        // The file being edited is the managed copy passed in; `before`
+        // bytes only prove the fixture was a real link to begin with.
+        assert_ne!(before, std::fs::read(&lnk).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 

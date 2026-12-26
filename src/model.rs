@@ -175,6 +175,31 @@ pub fn build_tree(
     Ok(level(None, categories, shortcuts, shortcuts_dir))
 }
 
+/// Would setting `category_id`'s parent to `new_parent` create a cycle
+/// (or reference a missing category)? Used by editor move operations;
+/// the picker already excludes descendants, this is the safety net.
+pub fn would_create_cycle(
+    categories: &[CategoryRow],
+    category_id: i64,
+    new_parent: Option<i64>,
+) -> bool {
+    let Some(mut cursor) = new_parent else {
+        return false;
+    };
+    let parent_of: HashMap<i64, Option<i64>> =
+        categories.iter().map(|c| (c.id, c.parent_id)).collect();
+    loop {
+        if cursor == category_id {
+            return true;
+        }
+        match parent_of.get(&cursor) {
+            Some(Some(parent)) => cursor = *parent,
+            Some(None) => return false,
+            None => return true, // missing parent: invalid move
+        }
+    }
+}
+
 /// Maximum depth of nested *categories* (root-level apps alone = 0).
 #[cfg(test)]
 pub fn max_category_depth(nodes: &[MenuNode]) -> usize {
@@ -315,6 +340,21 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn would_create_cycle_detects_self_and_descendant_moves() {
+        let cats = vec![
+            cat(1, "A", None, 0),
+            cat(2, "B", Some(1), 0),
+            cat(3, "C", Some(2), 0),
+        ];
+        assert!(would_create_cycle(&cats, 1, Some(1))); // self
+        assert!(would_create_cycle(&cats, 1, Some(3))); // descendant
+        assert!(would_create_cycle(&cats, 1, Some(99))); // missing parent
+        assert!(!would_create_cycle(&cats, 1, None)); // to root
+        assert!(!would_create_cycle(&cats, 3, Some(1))); // leaf up to A
+        assert!(!would_create_cycle(&cats, 2, None));
     }
 
     #[test]

@@ -31,8 +31,8 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DispatchMessageW, DrawIconEx,
-    GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
+    CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    DrawIconEx, GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
     GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MENU_ITEM_STATE, MENUITEMINFOW,
     MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
     MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
@@ -62,13 +62,25 @@ const CLASS_NAME: PCWSTR = w!("TrayStartHiddenWindow");
 const MUTEX_NAME: PCWSTR = w!("Local\\TrayStart.SingleInstance");
 
 pub struct App {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     nid: NOTIFYICONDATAW,
     mutex: HANDLE,
-    db: Database,
-    paths: AppPaths,
-    icons: IconCache,
-    windows_dir: PathBuf,
+    pub(crate) db: Database,
+    pub(crate) paths: AppPaths,
+    // --- Shortcut Editor state (Phase 3) ---
+    pub editor_hwnd: HWND,
+    pub editor_tree: HWND,
+    pub editor_list: HWND,
+    pub editor_status: HWND,
+    pub editor_buttons: Vec<HWND>,
+    pub editor_selected: Option<i64>,
+    pub editor_rows: Vec<crate::editor::EditorRow>,
+    pub editor_expanded: std::collections::HashSet<i64>,
+    pub editor_tree_map: std::collections::HashMap<isize, i64>,
+    pub editor_focus_list: bool,
+    pub dialog: Option<Box<crate::editor::DialogState>>,
+    pub(crate) icons: IconCache,
+    pub(crate) windows_dir: PathBuf,
     dpi: u32,
     taskbar_created: u32,
     // Boxed so record addresses stay stable while menu dwItemData pointers
@@ -210,6 +222,17 @@ pub fn run() -> Result<()> {
         mutex,
         db,
         paths,
+        editor_hwnd: HWND::default(),
+        editor_tree: HWND::default(),
+        editor_list: HWND::default(),
+        editor_status: HWND::default(),
+        editor_buttons: Vec::new(),
+        editor_selected: None,
+        editor_rows: Vec::new(),
+        editor_expanded: std::collections::HashSet::new(),
+        editor_tree_map: std::collections::HashMap::new(),
+        editor_focus_list: false,
+        dialog: None,
         icons,
         windows_dir,
         dpi: 96,
@@ -253,6 +276,10 @@ pub fn run() -> Result<()> {
             // SAFETY: same as above.
             unsafe { &mut *app_ptr }.show_tray_menu();
         }
+        Some("editor") => {
+            // SAFETY: same as above.
+            unsafe { &mut *app_ptr }.open_editor();
+        }
         _ => {}
     }
 
@@ -262,6 +289,10 @@ pub fn run() -> Result<()> {
     // the leaked App box, the mutex handle, then COM.
     // SAFETY: app_ptr is still the live App.
     let app_ref = unsafe { &*app_ptr };
+    if !app_ref.editor_hwnd.is_invalid() {
+        // Editor WM_DESTROY cleanup runs synchronously during destroy.
+        let _ = unsafe { DestroyWindow(app_ref.editor_hwnd) };
+    }
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &app_ref.nid) };
     // SAFETY: same as above; no other thread touches the App.
     let mut app_owned = unsafe { Box::from_raw(app_ptr) };
@@ -302,7 +333,12 @@ fn message_loop() {
     }
 }
 
-extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+pub(crate) extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: hwnd/wparam/lparam originate from the native dispatcher.
         unsafe { dispatch(hwnd, msg, wparam, lparam) }
@@ -325,6 +361,13 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
 
 impl App {
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if hwnd != self.hwnd {
+            // Editor window, its controls, or a modal dialog.
+            return match self.handle_editor_message(hwnd, msg, wparam, lparam) {
+                Some(result) => result,
+                None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            };
+        }
         if self.taskbar_created != 0 && msg == self.taskbar_created {
             // Explorer restarted: re-add the tray icon.
             let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &self.nid) };
@@ -370,7 +413,7 @@ impl App {
 
     /// Load the launcher tree fresh from the database, so changes are
     /// reflected on the next popup without restarting the app.
-    fn load_tree(&self) -> Result<Vec<MenuNode>> {
+    pub(crate) fn load_tree(&self) -> Result<Vec<MenuNode>> {
         let categories = self.db.load_categories()?;
         let shortcuts = self.db.load_shortcuts()?;
         build_tree(&categories, &shortcuts, &self.paths.shortcuts_dir)
@@ -467,7 +510,7 @@ impl App {
             Item {
                 label: "Shortcut Editor",
                 id: TRAY_CMD_EDITOR,
-                disabled: true,
+                disabled: false,
             },
             Item {
                 label: "Settings",
@@ -564,8 +607,10 @@ impl App {
         }
         let _ = unsafe { DestroyMenu(menu) };
 
-        if cmd == TRAY_CMD_EXIT {
-            unsafe { PostQuitMessage(0) };
+        match cmd {
+            TRAY_CMD_EXIT => unsafe { PostQuitMessage(0) },
+            TRAY_CMD_EDITOR => self.open_editor(),
+            _ => {}
         }
     }
 
@@ -770,7 +815,36 @@ impl App {
     }
 }
 
-fn show_error(hwnd: HWND, message: &str) {
+pub(crate) fn show_info(hwnd: HWND, title: &str, message: &str) {
+    let text = wide_str(message);
+    let caption = wide_str(title);
+    // SAFETY: strings are NUL-terminated and borrowed only for the call.
+    let _ = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+        )
+    };
+}
+
+pub(crate) fn confirm(hwnd: HWND, message: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO};
+    let text = wide_str(message);
+    // SAFETY: string is NUL-terminated and borrowed only for the call.
+    let result = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("TrayStart"),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    result == IDYES
+}
+
+pub(crate) fn show_error(hwnd: HWND, message: &str) {
     let text = wide_str(message);
     // SAFETY: strings are NUL-terminated and borrowed only for the call.
     let _ = unsafe {
