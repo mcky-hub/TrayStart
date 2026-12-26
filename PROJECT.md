@@ -13,7 +13,7 @@ can resume without the original conversation.
 | Phase | State |
 |---|---|
 | 1 — Native proof of concept (tray, hardcoded cascading menus) | **Complete (pending user manual-UI approval)** |
-| 2 — SQLite + shortcut management | Not started |
+| 2 — SQLite + shortcut management | **Complete (pending user approval)** |
 | 3 — Native Shortcut Editor | Not started |
 | 4 — Settings, hotkey, startup, Explorer-restart hardening | Not started (basic TaskbarCreated re-add present since Phase 1) |
 | 5 — Backup / recovery | Not started |
@@ -35,8 +35,9 @@ can resume without the original conversation.
 |---|---|
 | `windows` 0.101.0 (`default-features = false`) | All Win32/COM bindings. Features: `Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_Com`, `Win32_System_LibraryLoader`, `Win32_System_Registry`, `Win32_System_Threading`, `Win32_UI_Controls`, `Win32_UI_HiDpi`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging` |
 
-No other runtime crates in Phase 1. `Cargo.lock` is committed.
-Planned (Phase 2, not yet added): `rusqlite` with bundled SQLite.
+| `rusqlite` 0.44.0 (`bundled`) | SQLite storage; compiles/links SQLite 3.55 from source via `cc` (Phase 2) |
+
+`Cargo.lock` is committed.
 
 ## Architecture (Phase 1)
 
@@ -54,6 +55,10 @@ src/
 ├── model.rs     hardcoded prototype menu tree (Phase 1 only)
 ├── icons.rs     ExtractIconExW / SHGetFileInfoW extraction + HICON cache
 ├── launch.rs    ShellExecuteExW wrapper
+├── db.rs        SQLite layer: pragmas, migrations, repository, atomic seed
+├── paths.rs     %LOCALAPPDATA%\TrayStart layout (TRAYSTART_DATA_ROOT override)
+├── shortcuts.rs COM .lnk creation, .lnk byte-copy import + warnings,
+│                staged file/DB consistency, orphan reconciliation, seeding
 └── error.rs     unified AppError
 ```
 
@@ -85,11 +90,26 @@ Key decisions:
 
 ## Database schema
 
-Phase 2 (not yet implemented). Planned: `categories(id, name,
-parent_id, display_order)`, `shortcuts(id, category_id, display_name,
-managed_lnk, display_order)`, `settings(key, value)`, schema-version
-table; foreign keys enforced; `%LOCALAPPDATA%\TrayStart\` layout with
-`launcher.db`, `shortcuts\`, `backups\`, `logs\`.
+Implemented in Phase 2 (`PRAGMA user_version = 1`, migration chain in
+`db.rs`):
+
+- `categories(id PK AUTOINCREMENT, name NOT NULL CHECK non-blank,
+  parent_id REFERENCES categories ON DELETE RESTRICT, sort_order)`
+- `shortcuts(id PK AUTOINCREMENT, category_id REFERENCES categories
+  ON DELETE CASCADE, display_name NOT NULL, lnk_filename UNIQUE,
+  sort_order)` — categories and shortcuts share one `sort_order` space
+  per scope, so the launcher can interleave them.
+- `settings(key PK, value)` — currently holds `seeded_v1`.
+- Pragmas per connection: `foreign_keys=ON` (verified), `journal_mode=
+  DELETE`, `synchronous=FULL`, `busy_timeout=5s`.
+
+Layout: `%LOCALAPPDATA%\TrayStart\` (`launcher.db`, `shortcuts\` with
+`incoming\` staging, `backups\`, `logs\`), resolved via
+`SHGetKnownFolderPath`; `TRAYSTART_DATA_ROOT` overrides the root for
+isolated testing. First run seeds the Phase 1 tree as genuine managed
+`.lnk`s in one transaction guarded by `seeded_v1` — deleted entries
+are never reseeded. Startup reconciles unreferenced `.lnk`s into
+`backups\orphans-<timestamp>\` (moved, never deleted).
 
 ## Windows API integration (Phase 1)
 
@@ -145,6 +165,38 @@ and screenshots show correct order (Notepad → Accessories) with icons
 and text at 125% DPI. User re-test of the tray-click experience is
 still the acceptance gate for Phase 1.
 
+Phase 2 results (2026-12-26, after user approval of the Phase 1 fix):
+
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **21/21 pass**, including: FK enforcement and
+  `ON DELETE RESTRICT`, migration idempotency, corrupt-file detection
+  with the file left byte-identical, seed transaction + UNIQUE
+  filename rejection, `build_tree` orphan/cycle rejection and merged
+  ordering, EXE→`.lnk` creation read back via COM (target matches),
+  failed import leaving no file and no row, `.lnk` byte-identical copy
+  with unresolved-target warning, warning classification (relative /
+  unresolved / missing / healthy), seed never resurrecting deleted
+  rows, and orphan reconciliation moving stray files to
+  `backups\orphans-*` while keeping referenced ones.
+- `cargo build --release` — pass; exe 2,073,088 bytes (1.98 MB,
+  SQLite included), SHA-256
+  `3B16C16163C72CA11035F03463EC0ECF6B793B62079DE3B520A74CBFABA40AC3`
+- Live smoke against an isolated `TRAYSTART_DATA_ROOT` temp dir (real
+  `%LOCALAPPDATA%` untouched): first run created `launcher.db` + 10
+  managed `.lnk`s under `shortcuts\`; independent read-only SQLite
+  check: `user_version=1`, 5 categories, 10 shortcuts, `seeded_v1=1`,
+  `integrity_check=ok`, no FK violations, journal `delete`; working
+  set 21.01 MB with the popup open; second run left counts unchanged
+  (no reseed). Debug log confirms rows draw from DB-loaded records
+  with icons resolved through the managed links.
+- Not tested live by the agent: launching a seeded entry from the
+  actual tray popup (the user’s first real run) and the editor-facing
+  import entry points (no UI until Phase 3). Relative-target detection
+  is best-effort: `IShellLink::SetPath` absolutizes relative targets
+  when *creating* fixtures, so the relative branch is covered by the
+  pure classification test; links produced by external tools that
+  store raw relative paths are caught by the same branch.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -154,7 +206,9 @@ Explorer-restart recovery, repeated open/close resource growth.
 
 ## Known limitations (Phase 1)
 
-- Hardcoded menu tree; no SQLite, editor, settings, or hotkey yet.
+- Import APIs (`import_exe`/`import_lnk`) have no UI yet — the Shortcut
+  Editor lands in Phase 3; until then the database is populated only by
+  the first-run seed.
 - Shortcut Editor / Settings / About tray items are disabled placeholders.
 - No embedded manifest or application icon resource yet.
 - Single-click category expansion is native hover behaviour (to be

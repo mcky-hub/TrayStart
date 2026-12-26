@@ -13,10 +13,17 @@ use windows::core::PCWSTR;
 use crate::error::Result;
 use crate::icons::wide_path;
 
-pub fn launch(exe: &Path, hwnd: HWND) -> Result<()> {
-    let file = wide_path(exe);
+/// Launch a target file — an executable, or (normally) a managed `.lnk`,
+/// in which case the shortcut's own target, arguments and working
+/// directory are preserved by leaving `lpDirectory` null.
+pub fn launch(path: &Path, hwnd: HWND) -> Result<()> {
+    let file = wide_path(path);
+    let is_lnk = path
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false);
     let dir_buf;
-    let dir: PCWSTR = match exe.parent() {
+    let dir: PCWSTR = match path.parent().filter(|_| !is_lnk) {
         Some(parent) => {
             dir_buf = wide_path(parent);
             PCWSTR(dir_buf.as_ptr())

@@ -39,16 +39,34 @@ impl IconCache {
         Self::default()
     }
 
-    /// Owned icon for an executable, extracted at `icon_px` physical pixels.
+    /// Owned icon for an executable or managed `.lnk`, extracted at
+    /// `icon_px` physical pixels. For a `.lnk` the icon is taken from its
+    /// resolved target when possible, falling back to the link itself.
     pub fn icon_for(&mut self, exe: &Path, icon_px: i32) -> Option<HICON> {
         if let Some(h) = self.apps.get(exe) {
             return Some(*h);
         }
-        let owned = extract_exe_icon(exe, icon_px).or_else(|| extract_sh_get_file_info(exe));
+        let owned = self.extract_uncached(exe, icon_px);
         if let Some(h) = owned {
             self.apps.insert(exe.to_path_buf(), h);
         }
         owned
+    }
+
+    fn extract_uncached(&self, path: &Path, icon_px: i32) -> Option<HICON> {
+        let is_lnk = path
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        if is_lnk
+            && let Ok(Some(target)) = crate::shortcuts::resolve_lnk_target(path)
+            && target.is_absolute()
+            && let Some(icon) =
+                extract_exe_icon(&target, icon_px).or_else(|| extract_sh_get_file_info(&target))
+        {
+            return Some(icon);
+        }
+        extract_exe_icon(path, icon_px).or_else(|| extract_sh_get_file_info(path))
     }
 
     /// Traditional Windows folder icon, extracted against the Windows

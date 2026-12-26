@@ -42,13 +42,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::db::Database;
 use crate::error::{AppError, Result};
 use crate::icons::{IconCache, wide_str};
 use crate::launch;
 use crate::launcher::{
     ItemRecord, ROW_LOGICAL_PX, build_menu, find_record, placement_for_point, scale,
 };
-use crate::model::{MenuNode, hardcoded_model};
+use crate::model::{MenuNode, build_tree};
+use crate::paths::AppPaths;
 
 pub const WM_TRAYICON_MSG: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
@@ -63,7 +65,8 @@ pub struct App {
     hwnd: HWND,
     nid: NOTIFYICONDATAW,
     mutex: HANDLE,
-    model: Vec<MenuNode>,
+    db: Database,
+    paths: AppPaths,
     icons: IconCache,
     windows_dir: PathBuf,
     dpi: u32,
@@ -100,7 +103,46 @@ pub fn run() -> Result<()> {
     let com_initialized = hr.is_ok();
 
     let windows_dir = windows_dir();
-    let model = hardcoded_model(&windows_dir);
+
+    // Persistent storage: resolve layout, open + validate the database
+    // (a damaged file aborts startup untouched), migrate, seed a fresh
+    // database, then reconcile any interrupted file operations.
+    let paths = AppPaths::resolve()?;
+    paths.ensure_layout()?;
+    let db_existed = paths.db_file.is_file()
+        && std::fs::metadata(&paths.db_file)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    let mut db = Database::open(&paths.db_file)?;
+    if db_existed {
+        match db.integrity_ok() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AppError::Message(format!(
+                    "The TrayStart database appears damaged (integrity check failed) \
+                     and was left unchanged:\n{}\nRestore it from a backup, or remove \
+                     it manually to start over.",
+                    paths.db_file.display()
+                )));
+            }
+            Err(e) => {
+                return Err(AppError::Message(format!(
+                    "The TrayStart database could not be verified and was left \
+                     unchanged:\n{}\n{e}",
+                    paths.db_file.display()
+                )));
+            }
+        }
+    }
+    db.migrate()?;
+    crate::shortcuts::seed_if_needed(&mut db, &paths, &windows_dir)?;
+    let orphans = crate::shortcuts::reconcile_orphans(&db, &paths).unwrap_or_else(|e| {
+        crate::dbglog::log(&format!("orphan reconcile failed (continuing): {e}"));
+        0
+    });
+    crate::dbglog::log(&format!(
+        "startup: database ready, orphans_reconciled={orphans}"
+    ));
 
     let hinstance = HINSTANCE(
         unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -166,7 +208,8 @@ pub fn run() -> Result<()> {
         hwnd,
         nid,
         mutex,
-        model,
+        db,
+        paths,
         icons,
         windows_dir,
         dpi: 96,
@@ -325,13 +368,29 @@ impl App {
         }
     }
 
+    /// Load the launcher tree fresh from the database, so changes are
+    /// reflected on the next popup without restarting the app.
+    fn load_tree(&self) -> Result<Vec<MenuNode>> {
+        let categories = self.db.load_categories()?;
+        let shortcuts = self.db.load_shortcuts()?;
+        build_tree(&categories, &shortcuts, &self.paths.shortcuts_dir)
+    }
+
     fn show_launcher(&mut self) {
         self.refresh_dpi();
         self.current_records.clear();
         let mut actions: HashMap<u32, PathBuf> = HashMap::new();
 
+        let tree = match self.load_tree() {
+            Ok(tree) => tree,
+            Err(e) => {
+                show_error(self.hwnd, &format!("Failed to load launcher data:\n{e}"));
+                return;
+            }
+        };
+
         let root = match build_menu(
-            &self.model,
+            &tree,
             &mut self.icons,
             &self.windows_dir,
             self.dpi,

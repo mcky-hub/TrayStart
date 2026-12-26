@@ -1,16 +1,22 @@
 #![windows_subsystem = "windows"]
+// Phase 2 import APIs (import_exe/import_lnk, repository mutators) are
+// exercised by tests now and wired to the Shortcut Editor UI in Phase 3.
+#![allow(dead_code)]
 //! TrayStart — native Windows system-tray application launcher.
 //!
 //! Phase 1 proof of concept: native tray icon, hardcoded cascading
 //! owner-drawn popup menus, and shell launching. See `PROJECT.md`.
 
 mod app;
+mod db;
 mod dbglog;
 mod error;
 mod icons;
 mod launch;
 mod launcher;
 mod model;
+mod paths;
+mod shortcuts;
 
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::PCWSTR;

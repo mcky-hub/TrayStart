@@ -125,11 +125,11 @@ fn build_into(
         *next_id += 1;
 
         match node {
-            MenuNode::App { name, exe } => {
-                let icon = icons.icon_for(exe, icon_px).unwrap_or_default();
+            MenuNode::App { name, path } => {
+                let icon = icons.icon_for(path, icon_px).unwrap_or_default();
                 let ptr = push_record(records, name, icon, false);
                 insert_owner_drawn(parent, None, id, ptr, pos as u32)?;
-                actions.insert(id, exe.clone());
+                actions.insert(id, path.clone());
             }
             MenuNode::Category { name, children } => {
                 let sub = unsafe { CreatePopupMenu() }?;
