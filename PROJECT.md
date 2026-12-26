@@ -227,6 +227,26 @@ Phase 3 results (2026-12-26, after user approval of Phase 2):
   context menus) are covered by the underlying unit tests and await
   the user's manual acceptance test.
 
+Phase 3 fix (user manual test found three issues, all fixed):
+
+1. Toolbar labels used U+2026 `…`, which the button font renders as a
+   stray fallback glyph; now ASCII `...` with wider buttons.
+2. Modal dialogs were created at literal `(0, 0)` (screen top-left).
+   They are now centered over the editor, clamped to the owner
+   monitor's work area (`centered_position`, unit-tested incl.
+   negative-origin monitors).
+3. Tree right-click menu appeared in a screen corner: the handler
+   cast `lParam` to `POINT*` (reading the NMHDR handle as
+   coordinates), and `NMTREEVIEW.ptDrag` turned out to carry garbage
+   on right-clicks in testing. The handler now uses
+   `GetCursorPos()` for both hit-test and menu placement.
+
+Verified live via Win32 automation against a temp data root:
+dialog center == editor center (570,380), and the category context
+menu appears at the clicked tree item with the correct items.
+28/28 tests, clippy/fetch clean; release exe SHA-256
+`7DA71DF2055221048F17F8D011023CD20D73EE65BD4CFAE12284E72EF6D6B4A1`.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,

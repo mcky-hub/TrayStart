@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
@@ -40,15 +42,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetMessageW, GetParent, GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP,
-    IDC_ARROW, IsWindow, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED,
-    MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MINMAXINFO, MSG,
-    PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    GetCursorPos, GetMessageW, GetParent, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    HMENU, HWND_TOP, IDC_ARROW, IsWindow, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW,
+    MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MINMAXINFO, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -147,7 +150,17 @@ pub struct EditorLayout {
     pub buttons: Vec<RECT>,
 }
 
-const BUTTON_WIDTHS: [i32; 8] = [118, 140, 128, 62, 72, 98, 44, 54];
+const BUTTON_WIDTHS: [i32; 8] = [118, 140, 142, 62, 72, 110, 44, 54];
+
+/// Center a `w`×`h` dialog over `owner`, clamped inside `work`
+/// (a monitor work area, which may have a negative origin).
+pub fn centered_position(owner: RECT, work: RECT, w: i32, h: i32) -> (i32, i32) {
+    let x = owner.left + ((owner.right - owner.left) - w) / 2;
+    let y = owner.top + ((owner.bottom - owner.top) - h) / 2;
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
 
 pub fn compute_layout(width: i32, height: i32, dpi: u32) -> EditorLayout {
     let m = scale(8, dpi);
@@ -424,10 +437,10 @@ impl App {
         let labels = [
             "Add Category",
             "Add Subcategory",
-            "Add Shortcut…",
+            "Add Shortcut...",
             "Edit",
             "Delete",
-            "Move To…",
+            "Move To...",
             "Up",
             "Down",
         ];
@@ -1173,14 +1186,30 @@ impl App {
             self.hwnd
         };
         let title_w = wide_str(title);
+        // Center over the owner window, clamped to its monitor's work area.
+        let (dlg_x, dlg_y) = {
+            let mut owner_rect = RECT::default();
+            let _ = unsafe { GetWindowRect(owner, &mut owner_rect) };
+            let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                info.rcWork
+            } else {
+                owner_rect
+            };
+            centered_position(owner_rect, work, w, h)
+        };
         let hwnd = match unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("TrayStartDialog"),
                 PCWSTR(title_w.as_ptr()),
                 WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0),
-                0,
-                0,
+                dlg_x,
+                dlg_y,
                 w,
                 h,
                 Some(owner),
@@ -1882,8 +1911,18 @@ impl App {
                     self.editor_expanded.remove(&param);
                 }
             } else if nmhdr.code == NM_RCLICK {
-                // SAFETY: tree NM_RCLICK carries a POINT (screen coords).
-                let pt = unsafe { *(lparam.0 as *const POINT) };
+                // SAFETY: tree NM_RCLICK carries NMTREEVIEWW, but its
+                // ptDrag member is not reliably populated for clicks
+                // (observed garbage values in testing: the original
+                // POINT* cast read the NMHDR handle as coordinates and
+                // clamped the menu to a screen corner). The current
+                // cursor position is authoritative for this event.
+                let tv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+                let pt = cursor_point();
+                crate::dbglog::log(&format!(
+                    "tree NM_RCLICK ptDrag=({},{}) cursor=({},{}) itemNew.lParam={}",
+                    tv.ptDrag.x, tv.ptDrag.y, pt.x, pt.y, tv.itemNew.lParam.0
+                ));
                 let mut client = pt;
                 let _ = unsafe { ScreenToClient(self.editor_tree, &mut client) };
                 let mut hit = TVHITTESTINFO {
@@ -2331,6 +2370,53 @@ mod tests {
         let ids = subtree_ids(&cats, 1);
         assert_eq!(ids.len(), 3);
         assert!(ids.contains(&3) && !ids.contains(&4));
+    }
+
+    #[test]
+    fn centered_position_centers_and_clamps() {
+        let owner = RECT {
+            left: 400,
+            top: 300,
+            right: 1400,
+            bottom: 900,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Centered: ((400+1400-420)/2, (300+900-200)/2) = (690, 500).
+        assert_eq!(centered_position(owner, work, 420, 200), (690, 500));
+        // Dialog larger than owner near the right edge clamps to work area.
+        let owner_r = RECT {
+            left: 1500,
+            top: 800,
+            right: 1900,
+            bottom: 1030,
+        };
+        let (x, y) = centered_position(owner_r, work, 500, 300);
+        assert_eq!(x, 1920 - 500);
+        assert_eq!(y, 1040 - 300);
+        // Negative-origin (secondary) monitor.
+        let owner_neg = RECT {
+            left: -1200,
+            top: 100,
+            right: -200,
+            bottom: 700,
+        };
+        let work_neg = RECT {
+            left: -1280,
+            top: 0,
+            right: 0,
+            bottom: 1024,
+        };
+        let (x, y) = centered_position(owner_neg, work_neg, 400, 200);
+        assert_eq!(x, -1200 + (1000 - 400) / 2);
+        assert_eq!(y, 100 + (600 - 200) / 2);
+        // Dialog wider than the whole work area: pinned to work origin.
+        let (x, _) = centered_position(owner, work, 3000, 200);
+        assert_eq!(x, 0);
     }
 
     #[test]
