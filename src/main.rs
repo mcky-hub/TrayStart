@@ -5,6 +5,7 @@
 //! owner-drawn popup menus, and shell launching. See `PROJECT.md`.
 
 mod app;
+mod dbglog;
 mod error;
 mod icons;
 mod launch;

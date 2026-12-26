@@ -32,19 +32,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DispatchMessageW, DrawIconEx,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK,
-    MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE,
-    MIIM_ID, MIIM_STATE, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD,
-    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
-    WM_DRAWITEM, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
+    GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MENU_ITEM_STATE, MENUITEMINFOW,
+    MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::error::{AppError, Result};
 use crate::icons::{IconCache, wide_str};
 use crate::launch;
-use crate::launcher::{ItemRecord, ROW_LOGICAL_PX, build_menu, placement_for_point, scale};
+use crate::launcher::{
+    ItemRecord, ROW_LOGICAL_PX, build_menu, find_record, placement_for_point, scale,
+};
 use crate::model::{MenuNode, hardcoded_model};
 
 pub const WM_TRAYICON_MSG: u32 = WM_APP + 1;
@@ -76,7 +79,9 @@ pub struct App {
 /// already running.
 pub fn run() -> Result<()> {
     // Per-monitor DPI awareness V2, before any window exists.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let dpi_hr =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    crate::dbglog::log(&format!("SetProcessDpiAwarenessContext -> {dpi_hr:?}"));
 
     // Single-instance enforcement.
     // SAFETY: name is a static NUL-terminated wide string.
@@ -178,6 +183,13 @@ pub fn run() -> Result<()> {
     // SAFETY: app_ptr points at the live App for the duration of the loop.
     let app_ref = unsafe { &*app_ptr };
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &app_ref.nid) };
+    crate::dbglog::log(&format!(
+        "tray add={} tray_icon_invalid={} window_dpi={} gle={:?}",
+        added.as_bool(),
+        tray_icon.is_invalid(),
+        unsafe { GetDpiForWindow(hwnd) },
+        unsafe { GetLastError() },
+    ));
     if !added.as_bool() {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         let _ = unsafe { Box::from_raw(app_ptr) };
@@ -186,6 +198,19 @@ pub fn run() -> Result<()> {
         return Err(AppError::Message(
             "Shell_NotifyIconW(NIM_ADD) failed".into(),
         ));
+    }
+
+    // Debug reproduction hook: display one menu before entering the loop.
+    match crate::dbglog::show_requested().as_deref() {
+        Some("launcher") => {
+            // SAFETY: app_ptr is the live App; pointer installed above.
+            unsafe { &mut *app_ptr }.show_launcher();
+        }
+        Some("tray") => {
+            // SAFETY: same as above.
+            unsafe { &mut *app_ptr }.show_tray_menu();
+        }
+        _ => {}
     }
 
     message_loop();
@@ -285,6 +310,7 @@ impl App {
 
     fn on_tray_event(&mut self, lparam: LPARAM) {
         let event = (lparam.0 & 0xFFFF) as u32;
+        crate::dbglog::log(&format!("tray event={event:#x}"));
         match event {
             x if x == WM_LBUTTONUP => self.show_launcher(),
             x if x == WM_RBUTTONUP => self.show_tray_menu(),
@@ -320,12 +346,33 @@ impl App {
             }
         };
 
+        for (i, b) in self.current_records.iter().enumerate() {
+            crate::dbglog::log(&format!(
+                "record[{i}] addr={:#x} text={:?} cat={} icon_invalid={} dpi={}",
+                std::ptr::addr_of!(**b) as usize,
+                b.text,
+                b.is_category,
+                b.icon.is_invalid(),
+                self.dpi
+            ));
+        }
+        crate::dbglog::log(&format!(
+            "show_launcher actions={} records={}",
+            actions.len(),
+            self.current_records.len()
+        ));
+
         let (x, y, flags) = self.popup_placement();
         // Tray-menu idiom: foreground the owner so the popup dismisses
         // correctly on outside clicks.
         let _ = unsafe { SetForegroundWindow(self.hwnd) };
         // SAFETY: root is a live popup menu; records/actions outlive the call.
         let ret = unsafe { TrackPopupMenuEx(root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+        crate::dbglog::log(&format!(
+            "launcher TrackPopupMenuEx -> {} gle={:?}",
+            ret.0,
+            unsafe { GetLastError() }
+        ));
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
         // DestroyMenu on the root destroys all submenus.
         let _ = unsafe { DestroyMenu(root) };
@@ -381,7 +428,7 @@ impl App {
         ];
         let mut buffers: Vec<Vec<u16>> = Vec::new();
         let mut ok = true;
-        for item in &items {
+        for (idx, item) in items.iter().enumerate() {
             let mut buf = wide_str(item.label);
             let len = buf.len() as u32 - 1;
             buffers.push(std::mem::take(&mut buf));
@@ -392,7 +439,9 @@ impl App {
             }
             let mii = MENUITEMINFOW {
                 cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA,
+                // MIIM_STRING is required for dwTypeData to be stored;
+                // without it items are inserted with empty text.
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA | MIIM_STRING,
                 fType: MFT_STRING,
                 fState: state,
                 wID: item.id,
@@ -406,16 +455,40 @@ impl App {
             };
             // SAFETY: `buf` is owned by `buffers` and outlives the call;
             // `mii` is fully initialised.
-            if unsafe {
-                windows::Win32::UI::WindowsAndMessaging::InsertMenuItemW(menu, 0, true, &mii)
-            }
-            .is_err()
-            {
+            let ins = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::InsertMenuItemW(
+                    menu, idx as u32, true, &mii,
+                )
+            };
+            crate::dbglog::log(&format!(
+                "tray insert {:?} -> {ins:?} gle={:?}",
+                item.label,
+                unsafe { GetLastError() }
+            ));
+            if ins.is_err() {
                 ok = false;
                 break;
             }
         }
 
+        crate::dbglog::log(&format!("tray menu item count={}", unsafe {
+            GetMenuItemCount(Some(menu))
+        }));
+        if crate::dbglog::is_enabled() {
+            // Verify strings were stored (MIIM_STRING) by reading one back.
+            let mut buf = vec![0u16; 64];
+            let mut q = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                cch: buf.len() as u32,
+                ..Default::default()
+            };
+            // SAFETY: buffer/measure are valid for the call.
+            let r = unsafe { GetMenuItemInfoW(menu, TRAY_CMD_EXIT, false, &mut q) };
+            let text = String::from_utf16_lossy(&buf[..(q.cch as usize).min(buf.len())]);
+            crate::dbglog::log(&format!("tray stored Exit string -> {r:?} {text:?}"));
+        }
         let (x, y, flags) = self.popup_placement();
         let mut cmd: u32 = 0;
         if ok {
@@ -425,6 +498,10 @@ impl App {
                 unsafe { TrackPopupMenuEx(menu, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
             let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
             cmd = ret.0 as u32;
+            crate::dbglog::log(&format!(
+                "tray TrackPopupMenuEx -> {cmd} gle={:?}",
+                unsafe { GetLastError() }
+            ));
         }
         let _ = unsafe { DestroyMenu(menu) };
 
@@ -452,14 +529,24 @@ impl App {
             }
         };
         let p = placement_for_point(point, work, self.dpi);
+        crate::dbglog::log(&format!(
+            "placement point=({},{}) work=({},{},{},{}) dpi={} -> x={} y={} flags={:#x}",
+            point.x,
+            point.y,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom,
+            self.dpi,
+            p.x,
+            p.y,
+            p.flags
+        ));
         (p.x, p.y, p.flags)
     }
 
     fn record_for(&self, data: usize) -> Option<&ItemRecord> {
-        self.current_records
-            .iter()
-            .find(|b| std::ptr::addr_of!(**b) as usize == data)
-            .map(|b| &**b)
+        find_record(&self.current_records, data)
     }
 
     fn on_measure(&self, mis: *mut MEASUREITEMSTRUCT) {
@@ -471,6 +558,14 @@ impl App {
         let row_h = scale(ROW_LOGICAL_PX, self.dpi) as u32;
         mis.itemHeight = row_h;
         let record = self.record_for(mis.itemData);
+        crate::dbglog::log(&format!(
+            "MEASURE CtlID={} itemID={} itemData={:#x} hit={:?} dpi={}",
+            mis.CtlID,
+            mis.itemID,
+            mis.itemData,
+            record.map(|r| r.text.as_str()),
+            self.dpi
+        ));
         let text_w = match record {
             Some(r) => self.measure_text_width(&r.text),
             None => scale(220, self.dpi),
@@ -509,7 +604,20 @@ impl App {
         }
         // SAFETY: the system hands us a valid DRAWITEMSTRUCT for the call.
         let dis = unsafe { &*dis };
-        let Some(record) = self.record_for(dis.itemData) else {
+        let record_opt = self.record_for(dis.itemData);
+        crate::dbglog::log(&format!(
+            "DRAW CtlID={} itemID={} itemData={:#x} state={:#x} rc=({},{},{},{}) hit={:?}",
+            dis.CtlID,
+            dis.itemID,
+            dis.itemData,
+            dis.itemState.0,
+            dis.rcItem.left,
+            dis.rcItem.top,
+            dis.rcItem.right,
+            dis.rcItem.bottom,
+            record_opt.map(|r| r.text.as_str())
+        ));
+        let Some(record) = record_opt else {
             return;
         };
 
@@ -538,7 +646,7 @@ impl App {
             let ix = dis.rcItem.left + scale(10, self.dpi);
             let iy = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - icon_px) / 2;
             if !record.icon.is_invalid() {
-                let _ = DrawIconEx(
+                let r = DrawIconEx(
                     dis.hDC,
                     ix,
                     iy,
@@ -549,6 +657,14 @@ impl App {
                     None,
                     DI_NORMAL,
                 );
+                crate::dbglog::log(&format!(
+                    "DrawIconEx -> {r:?} gle={:?} font_invalid={} old_invalid={}",
+                    GetLastError(),
+                    font.is_invalid(),
+                    old.is_invalid()
+                ));
+            } else {
+                crate::dbglog::log("DrawIconEx skipped: icon invalid");
             }
 
             let mut text_rect = dis.rcItem;
@@ -559,16 +675,28 @@ impl App {
                 scale(10, self.dpi)
             };
             let mut wide: Vec<u16> = record.text.encode_utf16().collect();
-            DrawTextW(
+            let drawn = DrawTextW(
                 dis.hDC,
                 &mut wide,
                 &mut text_rect as *mut RECT,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+            crate::dbglog::log(&format!(
+                "DrawText {:?} -> {} gle={:?} rect=({},{},{},{}) fg={:#x}",
+                record.text,
+                drawn,
+                GetLastError(),
+                text_rect.left,
+                text_rect.top,
+                text_rect.right,
+                text_rect.bottom,
+                GetSysColor(fg)
+            ));
 
             if record.is_category {
                 let mut chevron_rect = dis.rcItem;
                 chevron_rect.left = chevron_rect.right - scale(30, self.dpi);
+                chevron_rect.right -= scale(6, self.dpi);
                 let mut chevron: [u16; 1] = [0x203A]; // '›'
                 DrawTextW(
                     dis.hDC,

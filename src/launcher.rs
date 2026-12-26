@@ -118,7 +118,9 @@ fn build_into(
     records: &mut Vec<Box<ItemRecord>>,
     actions: &mut HashMap<u32, PathBuf>,
 ) -> Result<()> {
-    for node in nodes {
+    // Position is the running index: InsertMenuItemW with by-position
+    // inserts AT that index, so 0 would prepend and reverse the menu.
+    for (pos, node) in nodes.iter().enumerate() {
         let id = *next_id;
         *next_id += 1;
 
@@ -126,7 +128,7 @@ fn build_into(
             MenuNode::App { name, exe } => {
                 let icon = icons.icon_for(exe, icon_px).unwrap_or_default();
                 let ptr = push_record(records, name, icon, false);
-                insert_owner_drawn(parent, None, id, ptr)?;
+                insert_owner_drawn(parent, None, id, ptr, pos as u32)?;
                 actions.insert(id, exe.clone());
             }
             MenuNode::Category { name, children } => {
@@ -146,7 +148,7 @@ fn build_into(
                     return Err(e);
                 }
                 let ptr = push_record(records, name, folder_icon, true);
-                if let Err(e) = insert_owner_drawn(parent, Some(sub), id, ptr) {
+                if let Err(e) = insert_owner_drawn(parent, Some(sub), id, ptr, pos as u32) {
                     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(sub) };
                     return Err(e);
                 }
@@ -154,6 +156,19 @@ fn build_into(
         }
     }
     Ok(())
+}
+
+/// Find the record whose *pointee* address equals the `dwItemData` value
+/// stored in the menu item. (through `find`, items arrive as `&&Box<_>`;
+// taking the address of `**b` there yields the Vec slot, not the pointee.)
+pub fn find_record(records: &[Box<ItemRecord>], data: usize) -> Option<&ItemRecord> {
+    records
+        .iter()
+        .find(|b| {
+            let item: &ItemRecord = b;
+            std::ptr::from_ref(item) as usize == data
+        })
+        .map(|b| &**b)
 }
 
 #[allow(clippy::vec_box)]
@@ -173,7 +188,13 @@ fn push_record(
     ptr
 }
 
-fn insert_owner_drawn(parent: HMENU, submenu: Option<HMENU>, id: u32, data: usize) -> Result<()> {
+fn insert_owner_drawn(
+    parent: HMENU,
+    submenu: Option<HMENU>,
+    id: u32,
+    data: usize,
+    position: u32,
+) -> Result<()> {
     let mut mask = MIIM_FTYPE | MIIM_DATA;
     if let Some(sub) = submenu {
         mask |= MIIM_SUBMENU;
@@ -196,7 +217,7 @@ fn insert_owner_drawn(parent: HMENU, submenu: Option<HMENU>, id: u32, data: usiz
         hbmpItem: Default::default(),
     };
     // SAFETY: `mii` is fully initialised and borrowed for the call only.
-    unsafe { InsertMenuItemW(parent, 0, true, &mii) }?;
+    unsafe { InsertMenuItemW(parent, position, true, &mii) }?;
     Ok(())
 }
 
@@ -247,6 +268,28 @@ mod tests {
         let p = placement_for_point(POINT { x: 1850, y: 1065 }, work(), 96);
         assert_eq!(p.x, 1920);
         assert_ne!(p.flags & TPM_RIGHTALIGN.0, 0);
+    }
+
+    #[test]
+    fn find_record_matches_pointee_address() {
+        let records: Vec<Box<ItemRecord>> = vec![
+            Box::new(ItemRecord {
+                text: "a".into(),
+                icon: HICON::default(),
+                is_category: false,
+            }),
+            Box::new(ItemRecord {
+                text: "b".into(),
+                icon: HICON::default(),
+                is_category: true,
+            }),
+        ];
+        let addr = std::ptr::from_ref(&*records[1]) as usize;
+        let hit = find_record(&records, addr).expect("pointee address must match");
+        assert_eq!(hit.text, "b");
+        assert!(hit.is_category);
+        assert!(find_record(&records, addr + 1).is_none());
+        assert!(find_record(&records, 0).is_none());
     }
 
     #[test]

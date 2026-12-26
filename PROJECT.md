@@ -48,6 +48,7 @@ src/
 ├── app.rs       hidden HWND_MESSAGE window, wndproc (catch_unwind boundary),
 │                tray add/remove, TaskbarCreated recovery, single-instance
 │                mutex, COM STA init, popup display, owner-draw handlers
+├── dbglog.rs    opt-in diagnostic log (env TRAYSTART_DEBUG; local temp file)
 ├── launcher.rs  HMENU tree construction (owner-drawn items), DPI scaling,
 │                pure popup-placement logic
 ├── model.rs     hardcoded prototype menu tree (Phase 1 only)
@@ -106,12 +107,14 @@ Automated:
 
 - `cargo fmt --check` — pass
 - `cargo clippy --all-targets -- -D warnings` — pass
-- `cargo test` — **8/8 pass** (menu-tree shape/depth; fixture paths rooted
+- `cargo test` — **9/9 pass** (menu-tree shape/depth; fixture paths rooted
   under `%SystemRoot%`; DPI scaling at 96/120/144/192; popup placement
-  for bottom/top taskbar and left/right edges)
+  for bottom/top taskbar and left/right edges; owner-draw record
+  pointee-address lookup regression test)
 - `cargo build --release` — pass; `target\release\traystart.exe`
-  193,536 bytes (0.18 MB), SHA-256
-  `91AFEA8D8C7108C02D86B700C5C8200734D0C43BCB44A62D9811D0F3A3BA0279`
+  220,160 bytes (0.21 MB), SHA-256
+  `012DD0184CC1C6FE15D1ABE0C76CB17E5876E3081326908B1DB3B1E4E6CB932E`
+  (supersedes the pre-fix 193,536-byte build below)
 - Live smoke (release exe): starts and stays alive; working set
   11.27 MB; no main window (`MainWindowHandle = 0`, no console);
   second instance exits immediately with code 0 leaving exactly one
@@ -120,6 +123,27 @@ Automated:
 - Fixture existence on this machine: notepad, cmd, msconfig, taskmgr,
   control, charmap, explorer, powershell, regedit (windows root) — all
   present. No fixture was launched by automated tests.
+
+Blank-menu fix (after first user manual test — menus opened but showed
+no text/icons): three root causes, all fixed and verified locally with
+opt-in debug logging plus screenshots of the displayed popup:
+
+1. `record_for` compared `dwItemData` against the address of the `Box`
+   slot in the Vec (`&&Box` through `Iterator::find`) instead of the
+   pointee, so every `WM_MEASUREITEM`/`WM_DRAWITEM` lookup missed.
+   Fixed via `launcher::find_record` + regression test.
+2. Tray-menu `MENUITEMINFOW` lacked `MIIM_STRING`, so `dwTypeData`
+   strings were never stored (items inserted `Ok` but empty).
+3. `InsertMenuItemW(..., 0, true, ...)` prepends at position 0, which
+   reversed both menus; now inserts at the running index.
+
+Re-verified after the fix: fmt/clippy `-D warnings` clean, 9/9 tests,
+release build + smoke (10.5 MB working set, single-instance, no
+leftover process), debug log shows lookup hits with `DrawIconEx` Ok
+and `DrawText` drawing all rows, tray string readback returns "Exit",
+and screenshots show correct order (Notepad → Accessories) with icons
+and text at 125% DPI. User re-test of the tray-click experience is
+still the acceptance gate for Phase 1.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
