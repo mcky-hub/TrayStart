@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -49,10 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SIZE,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -245,6 +246,9 @@ pub struct DialogState {
     pub settings_status: HWND,
     pub backup_options: Vec<PathBuf>,
     pub backup_target: Option<PathBuf>,
+    /// Set when this dialog's WM_DESTROY arrives; modal loops also
+    /// exit on this flag (deterministic close, not just IsWindow polls).
+    pub closed: bool,
 }
 
 impl DialogState {
@@ -274,6 +278,7 @@ impl DialogState {
             settings_status: HWND::default(),
             backup_options: Vec::new(),
             backup_target: None,
+            closed: false,
         }
     }
 }
@@ -389,6 +394,7 @@ impl App {
             hInstance: hinstance().unwrap_or_default(),
             lpszClassName: w!("TrayStartEditor"),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
             ..Default::default()
         };
         // SAFETY: wc is fully initialized and borrowed only for the call.
@@ -1201,6 +1207,7 @@ impl App {
             hInstance: hinstance().unwrap_or_default(),
             lpszClassName: w!("TrayStartDialog"),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
             ..Default::default()
         };
         let _ = unsafe { RegisterClassW(&wc) };
@@ -1728,7 +1735,11 @@ impl App {
         let mut msg = MSG::default();
         loop {
             let alive = valid(dlg) && unsafe { IsWindow(Some(dlg)) }.as_bool();
-            if !alive {
+            let closed = self
+                .dialog
+                .as_ref()
+                .is_some_and(|s| s.hwnd == dlg && s.closed);
+            if !alive || closed {
                 break;
             }
             // SAFETY: standard message pump into our wndproc.
@@ -1833,12 +1844,17 @@ impl App {
             }
             34 => {
                 // Settings: Restore... (picker; closes Settings on success).
+                // Close via posted WM_CLOSE so the Settings window is
+                // destroyed by its own modal loop after this nested
+                // picker stack has unwound, not re-entrantly inside it.
+                crate::dbglog::log("invoke: restore button (34)");
                 if kind == DialogKind::Settings
                     && self.open_restore_picker()
-                    && let Some(state) = &self.dialog
+                    && let Some(state) = &mut self.dialog
                 {
+                    state.accepted = true;
                     let dlg = state.hwnd;
-                    let _ = unsafe { DestroyWindow(dlg) };
+                    let _ = unsafe { PostMessageW(Some(dlg), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 }
             }
             IDC_BROWSE_TARGET => {
@@ -2000,6 +2016,10 @@ impl App {
             return None;
         }
         match msg {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let brush = unsafe { GetSysColorBrush(COLOR_WINDOW) };
+                Some(LRESULT(brush.0 as isize))
+            }
             WM_SIZE => {
                 self.apply_editor_layout();
                 Some(LRESULT(0))
@@ -2035,12 +2055,19 @@ impl App {
 
     fn handle_dialog_message(
         &mut self,
-        _hwnd: HWND,
+        hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Option<LRESULT> {
         match msg {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                // Match the (white) dialog client background instead of
+                // DefWindowProc's gray button-face brush, which showed
+                // as gray bands behind every label/checkbox.
+                let brush = unsafe { GetSysColorBrush(COLOR_WINDOW) };
+                Some(LRESULT(brush.0 as isize))
+            }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as u32;
                 self.invoke_dialog_command(id);
@@ -2049,6 +2076,15 @@ impl App {
             WM_CLOSE => {
                 self.invoke_dialog_command(IDC_CANCEL);
                 Some(LRESULT(0))
+            }
+            WM_DESTROY => {
+                if let Some(state) = &mut self.dialog
+                    && state.hwnd == hwnd
+                {
+                    state.closed = true;
+                }
+                crate::dbglog::log(&format!("dialog WM_DESTROY hwnd={hwnd:?}"));
+                None
             }
             _ => None,
         }

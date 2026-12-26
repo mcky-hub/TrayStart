@@ -350,6 +350,21 @@ Phase 5 results (2026-12-26, after user approval of Phase 4):
   backup (`...-091653-prerestore`), with DB counts (5, 10) and
   integrity `ok` afterwards.
 
+Cosmetic/close fixes (user test round): dialog labels no longer show
+gray band backgrounds (`WM_CTLCOLORSTATIC/BTN` now return the
+`COLOR_WINDOW` brush; dialog/editor class backgrounds set to match).
+The intermittent "Settings refuses to close after restore" was
+hardened at its fragile points: Settings is now closed via posted
+`WM_CLOSE` after the picker stack unwinds (not `DestroyWindow`
+inside nested dispatch), modal loops also exit on an explicit
+`closed` flag set from `WM_DESTROY`, and the picker loop/restore are
+panic-contained so the parked Settings state is always restored and
+re-enabled. Verified with five consecutive create→restore cycles
+against a temp root: Settings auto-closed every time with a clean
+trace log; Settings/About screenshots confirm no gray bands.
+Release exe SHA-256
+`D2DCA73C5B6FEDE1CCCE3419BE801A2971572A1C0041A0D95910ED31AFFECFA4`.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,

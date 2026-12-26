@@ -820,7 +820,15 @@ impl App {
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(dlg, SW_SHOW);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(listbox));
         }
-        self.modal_loop(dlg);
+        // Contain any panic in the picker loop: the parked Settings
+        // state must always be restored below, or the still-open
+        // Settings window would keep routing to a dead picker state
+        // (symptom: Settings buttons stop responding after restore).
+        let loop_result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.modal_loop(dlg)));
+        if loop_result.is_err() {
+            crate::dbglog::log("restore picker modal loop panicked; restoring settings state");
+        }
 
         let picker_state = self.dialog.take();
         self.dialog = saved_state;
@@ -830,21 +838,43 @@ impl App {
             }
         }
         let Some(state) = picker_state else {
+            crate::dbglog::log("restore picker: no dialog state after loop");
             return false;
         };
+        crate::dbglog::log(&format!(
+            "restore picker done accepted={} closed={}",
+            state.accepted, state.closed
+        ));
         if !state.accepted {
             return false;
         }
         let Some(target) = state.backup_target else {
             return false;
         };
-        match self.restore_from_backup(&target) {
-            Ok(message) => {
+        let restore_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.restore_from_backup(&target)
+        }));
+        match restore_result {
+            Ok(Ok(message)) => {
                 show_info(host, "TrayStart", &message);
                 true
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 show_error(host, &e);
+                false
+            }
+            Err(_) => {
+                crate::dbglog::log("restore panicked; attempting recovery reopen");
+                if !self.db.is_open() {
+                    let _ = recover_interrupted(&self.paths);
+                    let _ = self.db.reopen(&self.paths.db_file);
+                }
+                show_error(
+                    host,
+                    "Restore hit an internal error. Your previous data was preserved \
+                     in the backups folder; please check Settings and restart TrayStart \
+                     if the launcher does not respond.",
+                );
                 false
             }
         }

@@ -640,6 +640,7 @@ impl App {
         }
         self.modal_loop(dlg);
         let was_saved = self.dialog.as_ref().is_some_and(|s| s.accepted);
+        crate::dbglog::log(&format!("settings modal_loop exited saved={was_saved}"));
         self.dialog.take();
         if was_saved {
             crate::dbglog::log("settings saved");
