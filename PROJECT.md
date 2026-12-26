@@ -18,7 +18,7 @@ can resume without the original conversation.
 | 4 — Settings, hotkey, startup, Explorer-restart hardening | **Complete (pending user approval)** |
 | 5 — Backup / recovery | **Complete (pending user approval)** |
 | 6 — UI polish / performance | **Complete (pending user approval)** |
-| 7 — Production-readiness audit / release hardening | Not started |
+| 7 — Production-readiness audit / release hardening | **Complete (pending user acceptance)** |
 
 ## Environment (verified 2026-12-26)
 
@@ -404,6 +404,50 @@ Phase 6 results (2026-12-26, after user approval of Phase 5):
   multi-monitor/taskbar-edge placement, DPI 100/150/200 % pass,
   dark-mode eyeball (already dark here), Tab/F6 editor navigation.
 
+Phase 7 results (2026-12-26, after user approval of Phase 6) — final
+production-readiness audit and release:
+
+- Version bumped to 1.0.0. Application icon generated
+  programmatically (`assets/tray.ico`, 7 sizes, rounded navy→teal
+  tile with white up-arrow) and embedded with version info via
+  `build.rs` + SDK `rc.exe` (icon group 1 + `VS_VERSION_INFO`);
+  tray icon now loads from the embedded resource with extraction
+  fallback. Verified: `(Get-Item).VersionInfo` reports
+  FileVersion/ProductVersion 1.0.0.0, and `mt.exe -dump` confirms
+  the Common Controls 6.0.0.0 / permonitorv2 / asInvoker manifest.
+- **Single-click launch verified live** (the Phase 7 emphasis):
+  one mouse click on root-level Notepad in the popup launched
+  exactly one Notepad process and dismissed the menu; keyboard
+  navigation through three nested submenu levels
+  (System Tools → Windows Utilities → Management) with a single
+  Enter launched Task Manager exactly once (menu command ID 1008)
+  and dismissed the menu. TrayStart stayed alive throughout.
+- Handle accounting clarified: first `ShellExecuteExW` launch warms
+  in-process Windows Shell infrastructure one-time (~+670 handles,
+  plateauing after; Phase 6 measured delta 0 over subsequent
+  cycles). Not a per-operation leak.
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **43/43 pass** (added malformed-`.lnk` import case).
+- `cargo audit` — installed (user-approved) and run:
+  **no vulnerabilities** across 34 locked crates (1,691 advisories
+  loaded).
+- `cargo build --release` — pass; exe 2,406,912 bytes (2.30 MB),
+  SHA-256 `CCAF9D089631DC4BAAE77F54D9DD2447EDE360CAB7B4AE274BE441AC9B565AC3`.
+  Identical copy at `dist\TrayStart.exe` (hash-verified match).
+- Final live checks (temp data root): startup-to-tray 52 ms;
+  warm popup build <1 ms; idle CPU 0.00 s/5 s; working set 12.2 MB
+  idle, ~18 MB after popup warmup (before first-launch shell
+  warmup); handles flat across repeated cycles. Light mode
+  screenshot-verified (brief theme toggle, restored after);
+  dark mode is the system default here and renders readable
+  light clients with immersive-dark title bars (full dark client
+  rendering would require the undocumented UXTheme subsystem,
+  excluded by decision). One Task Manager window launched by the
+  single-click test remains open (elevated; close via its ✕).
+- Remaining manual items for the user: Explorer-restart recovery,
+  taskbar on top/left/right edges, secondary-monitor tray,
+  DPI 100 %/150 %/200 % pass, visual theme-highlight judgement.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -418,9 +462,9 @@ Explorer-restart recovery, repeated open/close resource growth.
   External Explorer file drag-and-drop is supported.
 - Shortcut Editor / Settings / About tray items are all functional
   (removed placeholder limitation).
-- Application icon resource not yet embedded (manifest is embedded
-  since the Phase 3 icon fix; the icon resource itself arrives in
-  Phase 7).
+- Application icon + version info are embedded since Phase 7
+  (`assets/tray.ico` via `build.rs`/`rc.exe`); manifest has been
+  embedded since the Phase 3 icon-transparency fix.
 - Single-click category expansion is native hover behaviour (to be
   judged against the screenshot during manual testing — gate item).
 - Icon caches are invalidated on DPI change (Phase 6); icons are
@@ -435,6 +479,15 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
+# Release copy (v1.0.0): .\dist\TrayStart.exe
 ```
+
+Deploy: copy the exe anywhere (no installer, no admin needed).
+Uninstall: disable the hotkey/autostart in Settings (or stop
+TrayStart), delete the exe, and remove
+`%LOCALAPPDATA%\TrayStart\` and the Startup-folder `TrayStart.lnk`
+if present. All data is per-user under `%LOCALAPPDATA%\TrayStart\`;
+`TRAYSTART_DATA_ROOT` overrides it for testing, `TRAYSTART_DEBUG=1`
+enables local debug logging to `%TEMP%\traystart-debug.log`.
 
 Left-click tray icon → launcher popup. Right-click → menu (Exit quits).

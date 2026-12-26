@@ -225,8 +225,42 @@ pub fn run() -> Result<()> {
     }?;
 
     let mut icons = IconCache::new();
-    let tray_icon_path = windows_dir.join("System32").join("notepad.exe");
-    let tray_icon = icons.icon_for(&tray_icon_path, 32).unwrap_or_default();
+    // Prefer the embedded application icon (resource id 1, compiled by
+    // build.rs from assets/tray.ico); fall back to extracting Notepad's
+    // icon on unexpected failure.
+    let tray_icon = {
+        let dpi_now = unsafe { GetDpiForWindow(hwnd) };
+        let size = scale(32, if dpi_now == 0 { 96 } else { dpi_now });
+        // MAKEINTRESOURCEW(1) is a small-integer-as-pointer; the lint
+        // suggestion (ptr::dangling) would give the wrong value.
+        #[allow(clippy::manual_dangling_ptr)]
+        let loaded = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::LoadImageW(
+                Some(hinstance),
+                PCWSTR(1 as *const u16),
+                windows::Win32::UI::WindowsAndMessaging::IMAGE_ICON,
+                size,
+                size,
+                windows::Win32::UI::WindowsAndMessaging::IMAGE_FLAGS(0),
+            )
+        };
+        match loaded {
+            Ok(handle) => {
+                let icon = windows::Win32::UI::WindowsAndMessaging::HICON(handle.0);
+                if !icon.is_invalid() {
+                    icons.insert_cached(PathBuf::from("TrayStart.exe"), icon);
+                    icon
+                } else {
+                    let tray_icon_path = windows_dir.join("System32").join("notepad.exe");
+                    icons.icon_for(&tray_icon_path, 32).unwrap_or_default()
+                }
+            }
+            Err(_) => {
+                let tray_icon_path = windows_dir.join("System32").join("notepad.exe");
+                icons.icon_for(&tray_icon_path, 32).unwrap_or_default()
+            }
+        }
+    };
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

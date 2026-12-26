@@ -69,6 +69,16 @@ impl IconCache {
         }
     }
 
+    /// Insert an externally obtained icon into the cache (owned here).
+    pub fn insert_cached(&mut self, key: PathBuf, icon: HICON) {
+        if let Some(old) = self.apps.insert(key, icon) {
+            // SAFETY: replaced handle was owned solely by this cache.
+            unsafe {
+                let _ = DestroyIcon(old);
+            }
+        }
+    }
+
     /// Drop any cached icon for `path` (e.g. after its target changed),
     /// destroying the owned `HICON`.
     pub fn invalidate(&mut self, path: &Path) {

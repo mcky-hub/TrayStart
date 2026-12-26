@@ -750,6 +750,26 @@ mod tests {
     }
 
     #[test]
+    fn import_garbage_lnk_warns_unresolved_and_copies_bytes() {
+        let (root, paths, db) = setup("garbage");
+        let garbage = root.join("not-a-shortcut.lnk");
+        let bytes: Vec<u8> = (0..2048u32).map(|i| (i * 37 % 251) as u8).collect();
+        std::fs::write(&garbage, &bytes).unwrap();
+        let outcome = import_lnk(&db, &paths, &garbage, None, None).unwrap();
+        let warning = outcome.warning.clone().expect("garbage lnk must warn");
+        assert!(
+            warning.contains("could not be resolved")
+                || warning.contains("does not currently exist"),
+            "warning: {warning}"
+        );
+        let managed = paths.shortcuts_dir.join(&outcome.lnk_filename);
+        assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+        assert_eq!(db.counts().unwrap(), (0, 1));
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn lnk_properties_roundtrip_on_managed_copy() {
         let (root, _paths, _db) = setup("props");
         let exe = system_exe("notepad.exe");
