@@ -733,7 +733,7 @@ impl App {
 /// Load embedded application icon resource 1 at `size` physical px.
 /// Caller owns the handle. `None` on any failure (About then simply
 /// shows no icon).
-fn load_embedded_icon(size: i32) -> Option<HICON> {
+pub(crate) fn load_embedded_icon(size: i32) -> Option<HICON> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
     let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);

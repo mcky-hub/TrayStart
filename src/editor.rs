@@ -44,8 +44,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GW_OWNER, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetParent, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    HWND_TOP, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
+    GetMessageW, GetParent, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON,
+    HMENU, HWND_TOP, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
     LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED,
     MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MINMAXINFO, MSG,
     PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
@@ -298,6 +298,25 @@ fn is_visible(hwnd: HWND) -> bool {
     is_live(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()
 }
 
+/// Embedded app icon for window-class `hIcon`, loaded once per
+/// process and intentionally never destroyed (class icons live as
+/// long as the registered class). Invalid handle -> Windows'
+/// generic class icon, as before. (WNDCLASSW has no small-icon
+/// field; Windows scales `hIcon` for the title bar.)
+static CLASS_ICON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn class_icon() -> HICON {
+    let bits = *CLASS_ICON.get_or_init(|| {
+        crate::settings::load_embedded_icon(32)
+            .map(|h| h.0 as usize)
+            .unwrap_or(0)
+    });
+    // SAFETY: bits is the exact handle value returned by LoadImageW
+    // above (round-tripped through usize only to satisfy OnceLock's
+    // Sync bound); the handle itself is never destroyed.
+    HICON(bits as *mut std::ffi::c_void)
+}
+
 /// Bring a top-level window to the foreground and (optionally) give
 /// keyboard focus to `focus`. Without an explicit target, the focus
 /// the window already had (a child control set by the caller) is
@@ -435,6 +454,7 @@ impl App {
             hInstance: hinstance().unwrap_or_default(),
             lpszClassName: w!("TrayStartEditor"),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            hIcon: class_icon(),
             hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
             ..Default::default()
         };
@@ -1284,6 +1304,7 @@ impl App {
             hInstance: hinstance().unwrap_or_default(),
             lpszClassName: w!("TrayStartDialog"),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            hIcon: class_icon(),
             hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
             ..Default::default()
         };

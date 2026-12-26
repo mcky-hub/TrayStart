@@ -432,8 +432,8 @@ production-readiness audit and release:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
 - `cargo build --release` — pass; final exe 2,541,568 bytes
-  (2.42 MB, static CRT, v1.0.2), SHA-256
-  `0BE26497E77D784B2B8D956F8567862EA14B6ED000938403B1425FB09BEE4B06`.
+  (2.42 MB, static CRT, v1.0.3), SHA-256
+  `B9E89A31CAD3A413D98AE4A098C57E0AF86CF41B74274BBF3ADE26242D2DE57B`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -560,6 +560,18 @@ taller. Version bumped to 1.0.2 (About text and embedded
 File/ProductVersion 1.0.2.0). Gates: fmt/clippy clean, 47/47
 tests, `cargo audit` clean (34 crates).
 
+v1.0.3 (2026-12-26): window title-bar icons. Both visible window
+classes (`TrayStartEditor`, `TrayStartDialog`) registered with no
+`hIcon`, so every window showed the generic icon. Both classes
+now set `hIcon` to the embedded app icon (loaded once per
+process via the shared `load_embedded_icon`, never destroyed;
+generic fallback if loading fails). Verified by screenshot on
+About, the editor, and a New Category dialog from the dist exe.
+Per user request the build used `CARGO_TARGET_DIR` under `%TEMP%`
+— no `target\` folder exists in the project; only the updated
+`dist\TrayStart.exe` was kept. Gates: fmt/clippy clean, 47/47
+tests, `cargo audit` clean (34 crates).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -591,7 +603,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.2): .\dist\TrayStart.exe
+# Release copy (v1.0.3): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
