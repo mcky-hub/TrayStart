@@ -37,8 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
     MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONUP,
+    WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -79,6 +79,10 @@ pub struct App {
     pub editor_tree_map: std::collections::HashMap<isize, i64>,
     pub editor_focus_list: bool,
     pub dialog: Option<Box<crate::editor::DialogState>>,
+    // --- Settings / hotkey state (Phase 4) ---
+    pub hotkey: Option<crate::settings::Hotkey>,
+    pub hotkey_desired: Option<crate::settings::Hotkey>,
+    pub launcher_open: bool,
     pub(crate) icons: IconCache,
     pub(crate) windows_dir: PathBuf,
     dpi: u32,
@@ -155,6 +159,7 @@ pub fn run() -> Result<()> {
     crate::dbglog::log(&format!(
         "startup: database ready, orphans_reconciled={orphans}"
     ));
+    crate::settings::reconcile_startup(&db);
 
     let hinstance = HINSTANCE(
         unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -233,6 +238,9 @@ pub fn run() -> Result<()> {
         editor_tree_map: std::collections::HashMap::new(),
         editor_focus_list: false,
         dialog: None,
+        hotkey: None,
+        hotkey_desired: None,
+        launcher_open: false,
         icons,
         windows_dir,
         dpi: 96,
@@ -266,6 +274,21 @@ pub fn run() -> Result<()> {
         ));
     }
 
+    // Register the persisted global hotkey (if any). A startup conflict
+    // is logged and kept as desired-but-inactive; Settings shows it.
+    {
+        // SAFETY: app_ptr is the live App.
+        let app_mut = unsafe { &mut *app_ptr };
+        let desired = crate::settings::load_desired_hotkey(&app_mut.db);
+        app_mut.hotkey_desired = desired;
+        if let Some(hk) = desired {
+            match app_mut.register_hotkey(hk) {
+                Ok(()) => app_mut.hotkey = Some(hk),
+                Err(e) => crate::dbglog::log(&format!("startup hotkey registration failed: {e}")),
+            }
+        }
+    }
+
     // Debug reproduction hook: display one menu before entering the loop.
     match crate::dbglog::show_requested().as_deref() {
         Some("launcher") => {
@@ -279,6 +302,14 @@ pub fn run() -> Result<()> {
         Some("editor") => {
             // SAFETY: same as above.
             unsafe { &mut *app_ptr }.open_editor();
+        }
+        Some("settings") => {
+            // SAFETY: same as above.
+            unsafe { &mut *app_ptr }.open_settings();
+        }
+        Some("about") => {
+            // SAFETY: same as above.
+            unsafe { &mut *app_ptr }.open_about();
         }
         Some("props") => {
             // SAFETY: same as above.
@@ -299,6 +330,9 @@ pub fn run() -> Result<()> {
     // the leaked App box, the mutex handle, then COM.
     // SAFETY: app_ptr is still the live App.
     let app_ref = unsafe { &*app_ptr };
+    if let Some(dialog) = &app_ref.dialog {
+        let _ = unsafe { DestroyWindow(dialog.hwnd) };
+    }
     if !app_ref.editor_hwnd.is_invalid() {
         // Editor WM_DESTROY cleanup runs synchronously during destroy.
         let _ = unsafe { DestroyWindow(app_ref.editor_hwnd) };
@@ -306,6 +340,7 @@ pub fn run() -> Result<()> {
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &app_ref.nid) };
     // SAFETY: same as above; no other thread touches the App.
     let mut app_owned = unsafe { Box::from_raw(app_ptr) };
+    app_owned.unregister_hotkey();
     app_owned.icons.destroy_all();
     let mutex = app_owned.mutex;
     let com_initialized = app_owned.com_initialized;
@@ -384,6 +419,12 @@ impl App {
             return LRESULT(0);
         }
         match msg {
+            WM_HOTKEY => {
+                if !self.launcher_open {
+                    self.show_launcher();
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -479,7 +520,9 @@ impl App {
         // correctly on outside clicks.
         let _ = unsafe { SetForegroundWindow(self.hwnd) };
         // SAFETY: root is a live popup menu; records/actions outlive the call.
+        self.launcher_open = true;
         let ret = unsafe { TrackPopupMenuEx(root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+        self.launcher_open = false;
         crate::dbglog::log(&format!(
             "launcher TrackPopupMenuEx -> {} gle={:?}",
             ret.0,
@@ -525,12 +568,12 @@ impl App {
             Item {
                 label: "Settings",
                 id: TRAY_CMD_SETTINGS,
-                disabled: true,
+                disabled: false,
             },
             Item {
                 label: "About",
                 id: TRAY_CMD_ABOUT,
-                disabled: true,
+                disabled: false,
             },
             Item {
                 label: "Exit",
@@ -620,6 +663,8 @@ impl App {
         match cmd {
             TRAY_CMD_EXIT => unsafe { PostQuitMessage(0) },
             TRAY_CMD_EDITOR => self.open_editor(),
+            TRAY_CMD_SETTINGS => self.open_settings(),
+            TRAY_CMD_ABOUT => self.open_about(),
             _ => {}
         }
     }

@@ -214,6 +214,8 @@ pub enum DialogKind {
     NamePrompt,
     ShortcutProps { shortcut_id: i64 },
     MoveTo { kind: NodeKind, id: i64 },
+    Settings,
+    About,
 }
 
 pub struct DialogState {
@@ -234,6 +236,11 @@ pub struct DialogState {
     pub result_parent: Option<Option<i64>>,
     pub original_lnk_bytes: Vec<u8>,
     pub original_target: String,
+    // Settings dialog (Phase 4)
+    pub settings_startup_check: HWND,
+    pub settings_hotkey_check: HWND,
+    pub settings_capture: HWND,
+    pub settings_target: Option<crate::settings::Hotkey>,
 }
 
 impl DialogState {
@@ -256,6 +263,10 @@ impl DialogState {
             result_parent: None,
             original_lnk_bytes: Vec::new(),
             original_target: String::new(),
+            settings_startup_check: HWND::default(),
+            settings_hotkey_check: HWND::default(),
+            settings_capture: HWND::default(),
+            settings_target: None,
         }
     }
 }
@@ -281,7 +292,14 @@ fn hmenu_id(id: u32) -> HMENU {
     HMENU(id as *mut std::ffi::c_void)
 }
 
-fn create_child(parent: HWND, class: PCWSTR, text: &str, style: u32, id: u32, rect: RECT) -> HWND {
+pub(crate) fn create_child(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    id: u32,
+    rect: RECT,
+) -> HWND {
     let wide = wide_str(text);
     // SAFETY: class/text pointers are valid for the synchronous call.
     let hwnd = unsafe {
@@ -303,7 +321,7 @@ fn create_child(parent: HWND, class: PCWSTR, text: &str, style: u32, id: u32, re
     hwnd.unwrap_or_default()
 }
 
-fn set_text(hwnd: HWND, text: &str) {
+pub(crate) fn set_text(hwnd: HWND, text: &str) {
     if !valid(hwnd) {
         return;
     }
@@ -332,7 +350,7 @@ fn cursor_point() -> POINT {
 }
 
 impl App {
-    fn editor_dpi(&self) -> u32 {
+    pub(crate) fn editor_dpi(&self) -> u32 {
         let dpi = if valid(self.editor_hwnd) {
             unsafe { GetDpiForWindow(self.editor_hwnd) }
         } else {
@@ -1164,7 +1182,7 @@ impl App {
 
     // --- modal dialogs -----------------------------------------------------------
 
-    fn create_dialog(
+    pub(crate) fn create_dialog(
         &mut self,
         title: &str,
         width_logical: i32,
@@ -1222,7 +1240,24 @@ impl App {
             } else {
                 owner_rect
             };
-            centered_position(owner_rect, work, w, h)
+            // The hidden tray window as owner (Settings/About from the
+            // tray menu) has no meaningful on-screen rect — its reported
+            // 170x47 rect at the origin would clamp dialogs to a corner.
+            // Center those on the work area itself.
+            let owner_rect = if owner == self.hwnd
+                || owner_rect.right - owner_rect.left <= 0
+                || owner_rect.bottom - owner_rect.top <= 0
+            {
+                work
+            } else {
+                owner_rect
+            };
+            let pos = centered_position(owner_rect, work, w, h);
+            crate::dbglog::log(&format!(
+                "create_dialog owner_rect={owner_rect:?} work={work:?} size=({w},{h}) pos=({},{})",
+                pos.0, pos.1
+            ));
+            pos
         };
         let hwnd = match unsafe {
             CreateWindowExW(
@@ -1251,7 +1286,7 @@ impl App {
         hwnd
     }
 
-    fn dialog_button(
+    pub(crate) fn dialog_button(
         &mut self,
         parent: HWND,
         text: &str,
@@ -1270,7 +1305,7 @@ impl App {
         focus.push(b);
     }
 
-    fn dialog_label(&self, parent: HWND, text: &str, rect: RECT) {
+    pub(crate) fn dialog_label(&self, parent: HWND, text: &str, rect: RECT) {
         let _ = create_child(
             parent,
             w!("STATIC"),
@@ -1676,7 +1711,7 @@ impl App {
         }
     }
 
-    fn modal_loop(&mut self, dlg: HWND) {
+    pub(crate) fn modal_loop(&mut self, dlg: HWND) {
         let owner = self.editor_hwnd;
         if valid(owner) {
             unsafe {
@@ -1700,12 +1735,21 @@ impl App {
                     self.dialog_tab_next(unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
                     continue;
                 }
-                if key == VK_RETURN.0 as u32 {
-                    self.dialog_command(IDC_OK);
-                    continue;
-                }
                 if key == VK_ESCAPE.0 as u32 {
                     self.dialog_command(IDC_CANCEL);
+                    continue;
+                }
+                // Settings hotkey capture: keys typed while the capture
+                // field is focused define the combination.
+                let capturing = self.dialog.as_ref().is_some_and(|s| {
+                    s.kind == DialogKind::Settings && msg.hwnd == s.settings_capture
+                });
+                if capturing {
+                    self.capture_hotkey_key(key);
+                    continue;
+                }
+                if key == VK_RETURN.0 as u32 {
+                    self.dialog_command(IDC_OK);
                     continue;
                 }
             }
@@ -1821,6 +1865,20 @@ impl App {
                         if let Some(state) = &mut self.dialog {
                             state.accepted = true;
                             state.result_parent = Some(selected);
+                        }
+                    }
+                    DialogKind::Settings => {
+                        if let Err(e) = self.apply_settings_from_dialog() {
+                            show_error(dlg, &e);
+                            return;
+                        }
+                        if let Some(state) = &mut self.dialog {
+                            state.accepted = true;
+                        }
+                    }
+                    DialogKind::About => {
+                        if let Some(state) = &mut self.dialog {
+                            state.accepted = true;
                         }
                     }
                 }

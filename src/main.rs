@@ -17,6 +17,7 @@ mod launch;
 mod launcher;
 mod model;
 mod paths;
+mod settings;
 mod shortcuts;
 
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};

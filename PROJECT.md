@@ -15,7 +15,7 @@ can resume without the original conversation.
 | 1 — Native proof of concept (tray, hardcoded cascading menus) | **Complete (pending user manual-UI approval)** |
 | 2 — SQLite + shortcut management | **Complete (pending user approval)** |
 | 3 — Native Shortcut Editor | **Complete (pending user approval)** |
-| 4 — Settings, hotkey, startup, Explorer-restart hardening | Not started (basic TaskbarCreated re-add present since Phase 1) |
+| 4 — Settings, hotkey, startup, Explorer-restart hardening | **Complete (pending user approval)** |
 | 5 — Backup / recovery | Not started |
 | 6 — UI polish / performance | Not started |
 | 7 — Production-readiness audit / release hardening | Not started |
@@ -51,6 +51,7 @@ src/
 │                mutex, COM STA init, popup display, owner-draw handlers
 ├── dbglog.rs    opt-in diagnostic log (env TRAYSTART_DEBUG; local temp file)
 ├── editor.rs    native Shortcut Editor window, dialogs, drag-and-drop
+├── settings.rs  Settings/About dialogs, Startup-folder autostart, global hotkey
 ├── launcher.rs  HMENU tree construction (owner-drawn items), DPI scaling,
 │                pure popup-placement logic
 ├── model.rs     hardcoded prototype menu tree (Phase 1 only)
@@ -273,6 +274,41 @@ controls use v6. Shortcut Properties: label column widened
 button widened with ASCII `...`. Screenshot-verified at 125% DPI:
 transparent icons, one-line label, clean Browse button. Release exe
 SHA-256 `0C69BD6DC4743D64C368AF765EBC85B80B96C6514580A6EF7503C915C08C9A8F`.
+
+Phase 4 results (2026-12-26, after user approval of Phase 3):
+
+- Settings dialog (tray menu, now enabled): Start-with-Windows via a
+  genuine `TrayStart.lnk` in the Known Folder Startup directory
+  (state read back from the actual file: absent/current/stale;
+  stale targets auto-repaired at launch only when enabled in the DB,
+  a deliberately removed shortcut is reported, never silently
+  recreated; unrelated Startup entries untouched). Global hotkey via
+  `RegisterHotKey` with `MOD_NOREPEAT`: capture-by-keypress UI
+  (Ctrl/Alt/Win required, Shift optional), transactional swap that
+  restores the previous combo on conflict, persisted only after the
+  OS operation succeeds, registered at startup from the DB (conflict
+  at startup → logged + shown as inactive in Settings), unregistered
+  on clean exit. `WM_HOTKEY` opens the launcher.
+- About dialog: name, `CARGO_PKG_VERSION`, one-line description; no
+  author/copyright invented (per approval (d)).
+- One bug found and fixed during verification: dialogs opened from
+  the tray (owner = hidden window with a meaningless 170×47 rect)
+  clamped to the work-area corner; they now center on the work area
+  when the hidden tray window is the owner.
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **32/32 pass**, adding hotkey encode/decode, label
+  formatting, modifier validation, and startup-state classification.
+- `cargo build --release` — pass; exe 2.17 MB, SHA-256
+  `B397444D57F5EBD3FE823BCBDF673043BEFBF2F17FB550B5BEB0A73E854ABAF8`
+- Live verification against a temp data root (real Startup folder and
+  real `%LOCALAPPDATA%` untouched; the user's running instance was
+  terminated for the rebuild): Settings dialog captured Ctrl+Alt+F12
+  via synthetic keys, persisted `hotkey_enabled=1`,
+  `hotkey=ctrl+alt+123` in the temp DB; on relaunch the same combo
+  opened the launcher popup (screenshot); About dialog
+  screenshot-verified centered. Startup-folder creation/removal in
+  the real profile, hotkey conflicts against a real second app, and
+  Explorer-restart recovery remain manual tests for the user.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
