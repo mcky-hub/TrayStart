@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,533,888 bytes
+- `cargo build --release` — pass; final exe 2,537,472 bytes
   (2.42 MB, static CRT), SHA-256
-  `52490099B279804FD95BF97680116F0B85A7FBC3235DBDE18B42320691F99F1A`.
+  `2E31DAD5C91859F66402FCF853D7E53C01A74539506FF8936B3D801C43C4FAF0`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
