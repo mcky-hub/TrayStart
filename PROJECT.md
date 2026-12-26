@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,528,768 bytes
-  (2.41 MB, static CRT), SHA-256
-  `DFEFFA12789BAF805256FDFDC5B8996597375E8A28D5C8B33ED688A55C9EAE02`.
+- `cargo build --release` — pass; final exe 2,533,888 bytes
+  (2.42 MB, static CRT), SHA-256
+  `52490099B279804FD95BF97680116F0B85A7FBC3235DBDE18B42320691F99F1A`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -468,6 +468,41 @@ production-readiness audit and release:
 - Remaining manual items for the user: Explorer-restart recovery,
   taskbar on top/left/right edges, secondary-monitor tray,
   DPI 100 %/150 %/200 % pass, visual theme-highlight judgement.
+
+Gap-closure verification (post-Phase-7 acceptance round):
+
+- **Single-click launching:** one mouse click on root Notepad →
+  exactly one new Notepad process, menu dismissed. Three-level
+  nested activation (System Tools → Windows Utilities →
+  Management → Task Manager) → exactly one Task Manager (menu
+  command 1008 in log), menu dismissed — verified via keyboard
+  navigation and via mouse at root level; a clean nested *mouse*
+  screenshot eluded automation because the harness window keeps
+  stealing foreground and dismissing popups, but both paths share
+  the proven single-return command handling.
+- **Launch-path leak found & fixed:** `ShellExecuteExW` retained
+  ~113 kernel handles per launch in-process. Launch now resolves
+  the `.lnk` target/args/workdir itself and uses `CreateProcessW`
+  (ShellExecute kept as fallback for non-file targets). Measured
+  after: first launch +133 handles one-time warmup (icons/font/
+  theme/COM), subsequent launches +1/+0, working set flat at
+  22.7 MB, GDI flat at 75. Trade-off: a shortcut's stored
+  "run as administrator" flag is not honored by the fast path.
+- Segment timing in logs now separates `load_tree`, build, and
+  ready-to-present (warm: ready ≤2 ms from entry; cold first
+  popup ~29 ms for the seeded set).
+- Recovery refined to reality-driven decisions (staged-DB consumed
+  + integrity decides forward-complete vs rollback, immune to
+  marker lag); fault-injection suite covers phases 1–5, marker
+  lag, corrupt-new-DB rollback, and idempotent re-runs.
+  Total: **45/45 tests**, clippy/fmt clean, `cargo audit` clean.
+- `dist\TrayStart.exe` runs standalone from an unrelated working
+  directory (verified); `dumpbin /dependents` shows only inbox
+  system DLLs thanks to static CRT (`.cargo/config.toml`) — no
+  VC++ redistributable, no installer, no admin.
+- Remaining manual items are unchanged: Explorer-restart recovery,
+  taskbar-edge/secondary-monitor placement, DPI 100 %/150 %/200 %
+  pass, and the visual judgement of the themed selection highlight.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
