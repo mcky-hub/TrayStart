@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,537,472 bytes
-  (2.42 MB, static CRT), SHA-256
-  `2E31DAD5C91859F66402FCF853D7E53C01A74539506FF8936B3D801C43C4FAF0`.
+- `cargo build --release` — pass; final exe 2,539,520 bytes
+  (2.42 MB, static CRT, v1.0.1), SHA-256
+  `33386B91523539DA9DE70E05790A0465BAAEA84B269A32D738EBB3031E8202DF`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -525,6 +525,24 @@ launching shares the proven single-return menu path with the
 root mouse test and nested keyboard test; a clean nested-mouse
 screenshot eluded automation due to harness foreground stealing.
 
+v1.0.1 cosmetic fixes (2026-12-26, user-reported): modal-dialog
+cancel no longer strands the parent window behind the foreground
+app. Root causes: `modal_loop` re-enabled the owner on close but
+never re-activated it (`SetForegroundWindow`/`BringWindowToTop`/
+focus restore now happen on both open and close via
+`activate_window`), and the Restore picker was owned by the
+editor/hidden tray window instead of Settings (now created with
+the Settings dialog as owner via `create_dialog_with_owner`;
+owner is read back with `GetWindow(GW_OWNER)` — `GetParent`
+returns nothing for owned top-level windows). Verified live:
+New Category, Rename Category, and Move To cancels return
+foreground+focus to the editor; Settings → Restore → mouse-click
+Cancel returns foreground+focus to Settings (debug-logged
+`set_foreground=true` with matching foreground HWND). About now
+shows `Version 1.0.1` / `Made by Mcky`; embedded File/Product
+version is 1.0.1.0. Gates: fmt/clippy clean, 47/47 tests,
+`cargo audit` clean (34 crates).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -556,7 +574,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.0): .\dist\TrayStart.exe
+# Release copy (v1.0.1): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

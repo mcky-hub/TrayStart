@@ -34,26 +34,27 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F2, VK_F6, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    EnableWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F2, VK_F6, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
     RemoveWindowSubclass, SUBCLASSPROC, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IsWindow, LB_ADDSTRING,
-    LB_GETCOUNT, LB_GETCURSEL, LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW,
-    MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
-    MINMAXINFO, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS,
-    WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GW_OWNER, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetParent, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    HWND_TOP, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
+    LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED,
+    MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MINMAXINFO, MSG,
+    PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -287,6 +288,46 @@ impl DialogState {
 
 fn valid(hwnd: HWND) -> bool {
     !hwnd.is_invalid()
+}
+
+fn is_live(hwnd: HWND) -> bool {
+    valid(hwnd) && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+fn is_visible(hwnd: HWND) -> bool {
+    is_live(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()
+}
+
+/// Bring a top-level window to the foreground and (optionally) give
+/// keyboard focus to `focus`. Without an explicit target, the focus
+/// the window already had (a child control set by the caller) is
+/// preserved. Used when a modal dialog opens and — critically — when
+/// it closes: destroying the dialog otherwise hands activation to
+/// whatever application happens to be next in z-order, leaving the
+/// parent window behind the foreground app (reported 2026-12-26).
+pub(crate) fn activate_window(hwnd: HWND, what: &str, focus: Option<HWND>) {
+    if !is_visible(hwnd) {
+        return;
+    }
+    let prev_focus = unsafe { GetFocus() };
+    // SAFETY: hwnd is a live, visible window owned by this process.
+    unsafe {
+        let _ = BringWindowToTop(hwnd);
+        let fg = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        crate::dbglog::log(&format!(
+            "activate {what} hwnd={hwnd:?} set_foreground={} foreground_now={:?}",
+            fg.as_bool(),
+            GetForegroundWindow()
+        ));
+    }
+    let target = focus
+        .filter(|h| is_live(*h))
+        .or_else(|| is_live(prev_focus).then_some(prev_focus));
+    if let Some(t) = target {
+        // SAFETY: t is a live window of this process/thread.
+        let _ = unsafe { SetFocus(Some(t)) };
+    }
 }
 
 pub(crate) fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -1218,6 +1259,20 @@ impl App {
         height_logical: i32,
         kind: DialogKind,
     ) -> HWND {
+        self.create_dialog_with_owner(title, width_logical, height_logical, kind, None)
+    }
+
+    /// Nested dialogs (e.g. the restore picker over Settings) pass an
+    /// explicit owner so Windows activation/z-order behave like a
+    /// real modal stack instead of siblings of the editor.
+    pub(crate) fn create_dialog_with_owner(
+        &mut self,
+        title: &str,
+        width_logical: i32,
+        height_logical: i32,
+        kind: DialogKind,
+        owner_override: Option<HWND>,
+    ) -> HWND {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(crate::app::wnd_proc),
             hInstance: hinstance().unwrap_or_default(),
@@ -1250,11 +1305,13 @@ impl App {
                 (client_w, client_h)
             }
         };
-        let owner = if valid(self.editor_hwnd) {
-            self.editor_hwnd
-        } else {
-            self.hwnd
-        };
+        let owner = owner_override
+            .filter(|h| is_live(*h))
+            .unwrap_or(if valid(self.editor_hwnd) {
+                self.editor_hwnd
+            } else {
+                self.hwnd
+            });
         let title_w = wide_str(title);
         // Center over the owner window, clamped to its monitor's work area.
         let (dlg_x, dlg_y) = {
@@ -1743,12 +1800,43 @@ impl App {
     }
 
     pub(crate) fn modal_loop(&mut self, dlg: HWND) {
-        let owner = self.editor_hwnd;
-        if valid(owner) {
-            unsafe {
-                let _ = EnableWindow(owner, false);
+        // The real owner is the dialog's parent (editor for editor
+        // dialogs, Settings for the restore picker, the hidden tray
+        // window for tray-launched Settings/About). Captured before
+        // the dialog is destroyed so it can be restored on exit.
+        // Owned top-level windows report their owner via GW_OWNER;
+        // GetParent returns none/error for them in windows-rs.
+        let parent = unsafe { GetWindow(dlg, GW_OWNER) }
+            .ok()
+            .filter(|h| is_live(*h))
+            .or_else(|| unsafe { GetParent(dlg) }.ok().filter(|h| is_live(*h)));
+        crate::dbglog::log(&format!(
+            "modal_loop dlg={dlg:?} parent={parent:?} editor={:?} tray={:?}",
+            self.editor_hwnd, self.hwnd
+        ));
+        let editor_owner = is_live(self.editor_hwnd).then_some(self.editor_hwnd);
+        // Windows to disable while modal: the parent, plus the editor
+        // when it is a distinct window (parent is Settings, which is
+        // itself disabled by the picker — the editor must stay
+        // disabled too, as before). The hidden tray window is never
+        // disabled or activated.
+        let mut disabled: Vec<HWND> = Vec::new();
+        for cand in [parent, editor_owner] {
+            if let Some(h) = cand
+                && h != self.hwnd
+                && is_visible(h)
+                && !disabled.contains(&h)
+            {
+                // SAFETY: our own live top-level window.
+                unsafe {
+                    let _ = EnableWindow(h, false);
+                }
+                disabled.push(h);
             }
         }
+        // Come to the front ourselves (callers already ShowWindow +
+        // SetFocus a child; activate_window preserves that focus).
+        activate_window(dlg, "modal-open", None);
         let mut msg = MSG::default();
         loop {
             let alive = valid(dlg) && unsafe { IsWindow(Some(dlg)) }.as_bool();
@@ -1793,10 +1881,42 @@ impl App {
                 DispatchMessageW(&msg);
             }
         }
-        if valid(owner) {
-            unsafe {
-                let _ = EnableWindow(owner, true);
+        for h in &disabled {
+            if is_live(*h) {
+                // SAFETY: our own top-level window, disabled above.
+                unsafe {
+                    let _ = EnableWindow(*h, true);
+                }
             }
+        }
+        // Return activation to the parent window. Without this, the
+        // dialog's destruction lets Windows activate whatever app is
+        // next in z-order and the parent ends up behind it (the
+        // reported Cancel behaviour). Focus goes to the editor tree,
+        // or to the parent dialog's first focusable control when the
+        // parent is itself a dialog whose state is still current
+        // (nested pickers restore their parked state separately).
+        if let Some(p) = parent
+            && p != self.hwnd
+            && is_visible(p)
+        {
+            let focus = if p == self.editor_hwnd {
+                is_live(self.editor_tree).then_some(self.editor_tree)
+            } else {
+                self.dialog
+                    .as_ref()
+                    .filter(|s| s.hwnd == p)
+                    .and_then(|s| s.focus_order.first().copied())
+            };
+            activate_window(p, "modal-close-return", focus);
+        } else if let Some(e) = editor_owner
+            && is_visible(e)
+        {
+            activate_window(
+                e,
+                "modal-close-return-editor",
+                is_live(self.editor_tree).then_some(self.editor_tree),
+            );
         }
     }
 

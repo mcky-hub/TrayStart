@@ -649,13 +649,13 @@ impl App {
 
     pub fn open_about(&mut self) {
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("About TrayStart", 400, 176, DialogKind::About);
+        let dlg = self.create_dialog("About TrayStart", 400, 192, DialogKind::About);
         if !valid_hwnd(dlg) {
             return;
         }
         let m = scale(12, dpi);
         let text = format!(
-            "TrayStart\nVersion {}\n\nA lightweight native Windows system tray \
+            "TrayStart\nVersion {}\nMade by Mcky\n\nA lightweight native Windows system tray \
              application launcher with cascading category menus.",
             env!("CARGO_PKG_VERSION")
         );
@@ -666,10 +666,10 @@ impl App {
                 left: m,
                 top: m,
                 right: m + scale(376, dpi),
-                bottom: m + scale(96, dpi),
+                bottom: m + scale(112, dpi),
             },
         );
-        let by = m + scale(104, dpi);
+        let by = m + scale(120, dpi);
         let row_h = scale(24, dpi);
         let mut focus = Vec::new();
         self.dialog_button(

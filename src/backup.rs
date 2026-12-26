@@ -733,22 +733,21 @@ impl App {
 
         let saved_state = self.dialog.take();
         let saved_hwnd = saved_state.as_ref().map(|s| s.hwnd);
-        if let Some(h) = saved_hwnd {
-            // SAFETY: our own dialog window.
-            unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, false);
-            }
-        }
+        // Settings disable/enable is handled by modal_loop via the
+        // picker's real parent (below); no manual toggling here.
 
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("Restore Backup", 420, 320, DialogKind::BackupPicker);
+        // Owned by the Settings dialog so activation/z-order on
+        // close return to Settings, not to an unrelated foreground app.
+        let dlg = self.create_dialog_with_owner(
+            "Restore Backup",
+            420,
+            320,
+            DialogKind::BackupPicker,
+            saved_hwnd,
+        );
         if !valid(dlg) {
             self.dialog = saved_state;
-            if let Some(h) = saved_hwnd {
-                unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, true);
-                }
-            }
             return false;
         }
         let m = crate::launcher::scale(10, dpi);
@@ -834,9 +833,21 @@ impl App {
         let picker_state = self.dialog.take();
         self.dialog = saved_state;
         if let Some(h) = saved_hwnd {
+            // modal_loop normally re-enables and re-activates the
+            // parent (Settings) on exit; repeat the enable here so a
+            // picker-loop panic cannot leave Settings disabled, then
+            // re-activate explicitly now that the parked Settings
+            // state (and its focus order) is current again. This is
+            // what keeps Settings in front after Cancel.
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, true);
             }
+            let focus = self
+                .dialog
+                .as_ref()
+                .filter(|s| s.hwnd == h)
+                .and_then(|s| s.focus_order.first().copied());
+            crate::editor::activate_window(h, "settings-after-restore-picker", focus);
         }
         let Some(state) = picker_state else {
             crate::dbglog::log("restore picker: no dialog state after loop");
