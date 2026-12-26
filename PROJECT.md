@@ -17,7 +17,7 @@ can resume without the original conversation.
 | 3 — Native Shortcut Editor | **Complete (pending user approval)** |
 | 4 — Settings, hotkey, startup, Explorer-restart hardening | **Complete (pending user approval)** |
 | 5 — Backup / recovery | **Complete (pending user approval)** |
-| 6 — UI polish / performance | Not started |
+| 6 — UI polish / performance | **Complete (pending user approval)** |
 | 7 — Production-readiness audit / release hardening | Not started |
 
 ## Environment (verified 2026-12-26)
@@ -365,6 +365,45 @@ trace log; Settings/About screenshots confirm no gray bands.
 Release exe SHA-256
 `D2DCA73C5B6FEDE1CCCE3419BE801A2971572A1C0041A0D95910ED31AFFECFA4`.
 
+Phase 6 results (2026-12-26, after user approval of Phase 5):
+
+- Launcher: system menu font (`lfMenuFont`, cached per-DPI `HFONT`)
+  for measure/draw; selection highlight uses native theme rendering
+  (`DrawThemeBackground`, `MENU_POPUPITEM`/`MPI_HOT`, verified
+  `Ok(())` in logs on this system) with classic-color fallback.
+- Placement anchored to the tray icon rect
+  (`Shell_NotifyIconGetRect`) with cursor fallback; unit-tested for
+  bottom/top/left/right taskbar edges. Live log:
+  `tray_rect=(2170,1380,2210,1440) -> x=2170 y=1380`.
+- DPI changes invalidate icon caches (launcher refresh + editor
+  `WM_DPICHANGED` with suggested-rect application and relayout).
+- Editor keyboard: Tab cycles tree/list/toolbar, F6 toggles panes
+  (subclassed controls). Tree/list use the menu font.
+- Dark mode: system was already dark (`AppsUseLightTheme=0`);
+  title bars use the documented `DWMWA_USE_IMMERSIVE_DARK_MODE`
+  attribute; client areas render light-on-white and fully readable
+  (full dark client rendering would need the undocumented UXTheme
+  subsystem, excluded by decision).
+- Measured performance (temp data root): startup to tray icon
+  52 ms; launcher build+load 13 ms cold / <1 ms warm for the seeded
+  10 shortcuts; stress DB (65 categories / 500 shortcuts, unique
+  `.lnk` files) first-open build 686 ms (~1.4 ms/file COM icon
+  resolution + extraction), warm <1 ms; idle CPU 0.00 s over 5 s;
+  working set 12.1 MB idle / 18.3 MB after popup cycles (editor open
+  ~22.6 MB stress); exe 2.28 MB.
+- **Handle leak found and fixed:** popup cycles grew handles
+  ~+5/cycle (148 → 213 over 10 cycles) because only the root menu
+  was destroyed. `build_menu` now returns every created `HMENU`
+  and the caller destroys them all (children first; build-error
+  paths likewise). Re-measured: **delta 0** over 9 further cycles.
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **42/42 pass** (added tray-rect placement edges).
+- `cargo build --release` — pass; exe 2,392,064 bytes (2.28 MB),
+  SHA-256 `EFA493B189C46F4E2F487150645E79D81440825BD544D5D798C6A879149D5766`
+- Remaining manual checks for the user: hover highlight appearance,
+  multi-monitor/taskbar-edge placement, DPI 100/150/200 % pass,
+  dark-mode eyeball (already dark here), Tab/F6 editor navigation.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -377,16 +416,19 @@ Explorer-restart recovery, repeated open/close resource growth.
 - Internal drag-and-drop reordering inside the editor is deferred
   (approved in Phase 3): use Move To…, Up/Down, and Ctrl+Up/Down.
   External Explorer file drag-and-drop is supported.
-- Shortcut Editor / Settings / About tray items are disabled placeholders.
+- Shortcut Editor / Settings / About tray items are all functional
+  (removed placeholder limitation).
 - Application icon resource not yet embedded (manifest is embedded
   since the Phase 3 icon fix; the icon resource itself arrives in
   Phase 7).
 - Single-click category expansion is native hover behaviour (to be
   judged against the screenshot during manual testing — gate item).
-- Icon cache is keyed by path at first-use DPI; DPI-change refresh is
-  deferred to Phase 6.
-- Placement uses the cursor point (tray-icon rect refinement possible
-  later).
+- Icon caches are invalidated on DPI change (Phase 6); icons are
+  extracted at the largest available size and scaled by
+  `DrawIconEx`, so very old icons without a large size may soften
+  slightly above 100 % DPI.
+- Popup placement anchors to the tray icon rect with cursor
+  fallback (Phase 6).
 
 ## Build & run
 

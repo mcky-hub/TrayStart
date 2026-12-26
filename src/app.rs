@@ -15,30 +15,37 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, GetDC, GetMonitorInfoW,
-    GetStockObject, GetSysColor, GetSysColorBrush, GetTextExtentPoint32W, MONITORINFO,
-    MonitorFromPoint, ReleaseDC, SYSTEM_FONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, CreateFontIndirectW,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetSysColor, GetSysColorBrush,
+    GetTextExtentPoint32W, HFONT, MONITORINFO, MonitorFromPoint, MonitorFromRect, ReleaseDC,
+    SYSTEM_FONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Controls::{
+    CloseThemeData, DRAWITEMSTRUCT, DrawThemeBackground, HTHEME, MEASUREITEMSTRUCT, MENU_POPUPITEM,
+    MPI_HOT, ODS_SELECTED, OpenThemeData,
+};
+
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     DrawIconEx, GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
     GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MENU_ITEM_STATE, MENUITEMINFOW,
     MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SetForegroundWindow, SetWindowLongPtrW,
+    SystemParametersInfoW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -47,7 +54,8 @@ use crate::error::{AppError, Result};
 use crate::icons::{IconCache, wide_str};
 use crate::launch;
 use crate::launcher::{
-    ItemRecord, ROW_LOGICAL_PX, build_menu, find_record, placement_for_point, scale,
+    ItemRecord, ROW_LOGICAL_PX, build_menu, find_record, placement_for_point,
+    placement_for_tray_rect, scale,
 };
 use crate::model::{MenuNode, build_tree};
 use crate::paths::AppPaths;
@@ -83,9 +91,14 @@ pub struct App {
     pub hotkey: Option<crate::settings::Hotkey>,
     pub hotkey_desired: Option<crate::settings::Hotkey>,
     pub launcher_open: bool,
+    // --- Phase 6: menu font + theme caches ---
+    pub menu_font: HFONT,
+    pub menu_font_owned: bool,
+    pub menu_font_dpi: u32,
+    pub menu_theme: HTHEME,
     pub(crate) icons: IconCache,
     pub(crate) windows_dir: PathBuf,
-    dpi: u32,
+    pub(crate) dpi: u32,
     taskbar_created: u32,
     // Boxed so record addresses stay stable while menu dwItemData pointers
     // to them are built (Vec reallocations must not move pointees).
@@ -97,6 +110,7 @@ pub struct App {
 /// Entry point. Returns `Ok` on clean exit and when another instance is
 /// already running.
 pub fn run() -> Result<()> {
+    let started = std::time::Instant::now();
     // Per-monitor DPI awareness V2, before any window exists.
     let dpi_hr =
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -249,6 +263,10 @@ pub fn run() -> Result<()> {
         hotkey: None,
         hotkey_desired: None,
         launcher_open: false,
+        menu_font: HFONT::default(),
+        menu_font_owned: false,
+        menu_font_dpi: 0,
+        menu_theme: HTHEME(0),
         icons,
         windows_dir,
         dpi: 96,
@@ -271,6 +289,10 @@ pub fn run() -> Result<()> {
         tray_icon.is_invalid(),
         unsafe { GetDpiForWindow(hwnd) },
         unsafe { GetLastError() },
+    ));
+    crate::dbglog::log(&format!(
+        "startup tray ready in {} ms",
+        started.elapsed().as_millis()
     ));
     if !added.as_bool() {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
@@ -349,6 +371,14 @@ pub fn run() -> Result<()> {
     // SAFETY: same as above; no other thread touches the App.
     let mut app_owned = unsafe { Box::from_raw(app_ptr) };
     app_owned.unregister_hotkey();
+    if app_owned.menu_font_owned && !app_owned.menu_font.is_invalid() {
+        // SAFETY: handle created by ensure_menu_font.
+        let _ = unsafe { DeleteObject(app_owned.menu_font.into()) };
+    }
+    if app_owned.menu_theme.0 != 0 {
+        // SAFETY: handle opened by ensure_menu_theme.
+        let _ = unsafe { CloseThemeData(app_owned.menu_theme) };
+    }
     app_owned.icons.destroy_all();
     let mutex = app_owned.mutex;
     let com_initialized = app_owned.com_initialized;
@@ -465,9 +495,63 @@ impl App {
 
     fn refresh_dpi(&mut self) {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        if dpi != 0 {
+        if dpi != 0 && dpi != self.dpi {
             self.dpi = dpi;
+            // Icons extracted at the old DPI would be scaled/blurry.
+            self.icons.clear_all();
+            if !self.editor_hwnd.is_invalid() {
+                self.apply_editor_layout();
+                self.refresh_editor(None);
+            }
         }
+    }
+
+    /// The system menu font (lfMenuFont), created once per DPI and
+    /// cached; falls back to the stock system font.
+    pub(crate) fn ensure_menu_font(&mut self) -> HFONT {
+        if !self.menu_font.is_invalid() && self.menu_font_dpi == self.dpi {
+            return self.menu_font;
+        }
+        if self.menu_font_owned && !self.menu_font.is_invalid() {
+            // SAFETY: handle created by CreateFontIndirectW below.
+            let _ = unsafe { DeleteObject(self.menu_font.into()) };
+            self.menu_font = HFONT::default();
+            self.menu_font_owned = false;
+        }
+        let mut ncm = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: ncm is a valid, correctly-sized out-buffer.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+                Some(&mut ncm as *mut NONCLIENTMETRICSW as *mut std::ffi::c_void),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if ok.is_ok() {
+            // SAFETY: LOGFONTW from the system metrics call.
+            let hf = unsafe { CreateFontIndirectW(&ncm.lfMenuFont) };
+            if !hf.is_invalid() {
+                self.menu_font = hf;
+                self.menu_font_owned = true;
+                self.menu_font_dpi = self.dpi;
+                return hf;
+            }
+        }
+        self.menu_font = HFONT(unsafe { GetStockObject(SYSTEM_FONT) }.0);
+        self.menu_font_owned = false;
+        self.menu_font_dpi = self.dpi;
+        self.menu_font
+    }
+
+    pub(crate) fn ensure_menu_theme(&mut self) -> HTHEME {
+        if self.menu_theme.0 == 0 {
+            self.menu_theme = unsafe { OpenThemeData(Some(self.hwnd), w!("Menu")) };
+        }
+        self.menu_theme
     }
 
     /// Load the launcher tree fresh from the database, so changes are
@@ -479,6 +563,7 @@ impl App {
     }
 
     fn show_launcher(&mut self) {
+        let build_started = std::time::Instant::now();
         self.refresh_dpi();
         self.current_records.clear();
         let mut actions: HashMap<u32, PathBuf> = HashMap::new();
@@ -491,7 +576,7 @@ impl App {
             }
         };
 
-        let root = match build_menu(
+        let built = match build_menu(
             &tree,
             &mut self.icons,
             &self.windows_dir,
@@ -507,6 +592,11 @@ impl App {
             }
         };
 
+        crate::dbglog::log(&format!(
+            "launcher build+load took {} ms ({} records)",
+            build_started.elapsed().as_millis(),
+            self.current_records.len()
+        ));
         for (i, b) in self.current_records.iter().enumerate() {
             crate::dbglog::log(&format!(
                 "record[{i}] addr={:#x} text={:?} cat={} icon_invalid={} dpi={}",
@@ -529,7 +619,8 @@ impl App {
         let _ = unsafe { SetForegroundWindow(self.hwnd) };
         // SAFETY: root is a live popup menu; records/actions outlive the call.
         self.launcher_open = true;
-        let ret = unsafe { TrackPopupMenuEx(root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+        let ret =
+            unsafe { TrackPopupMenuEx(built.root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
         self.launcher_open = false;
         crate::dbglog::log(&format!(
             "launcher TrackPopupMenuEx -> {} gle={:?}",
@@ -537,8 +628,9 @@ impl App {
             unsafe { GetLastError() }
         ));
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-        // DestroyMenu on the root destroys all submenus.
-        let _ = unsafe { DestroyMenu(root) };
+        // Destroy every created menu (children first): destroying only
+        // the root leaked the submenus (~5 handles per popup).
+        built.destroy_all();
         self.current_records.clear();
 
         let cmd = ret.0 as u32;
@@ -678,6 +770,42 @@ impl App {
     }
 
     fn popup_placement(&self) -> (i32, i32, u32) {
+        // Preferred: anchor to the tray icon's own rectangle (works for
+        // tray clicks and for global-hotkey invocation alike).
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            guidItem: Default::default(),
+        };
+        if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&ident) }
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+                let p = placement_for_tray_rect(rect, mi.rcWork, self.dpi);
+                crate::dbglog::log(&format!(
+                    "placement tray_rect=({},{},{},{}) work=({},{},{},{}) -> x={} y={} flags={:#x}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                    p.x,
+                    p.y,
+                    p.flags
+                ));
+                return (p.x, p.y, p.flags);
+            }
+        }
         let mut point = POINT::default();
         let _ = unsafe { GetCursorPos(&mut point) };
         let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
@@ -716,7 +844,7 @@ impl App {
         find_record(&self.current_records, data)
     }
 
-    fn on_measure(&self, mis: *mut MEASUREITEMSTRUCT) {
+    fn on_measure(&mut self, mis: *mut MEASUREITEMSTRUCT) {
         if mis.is_null() {
             return;
         }
@@ -724,6 +852,7 @@ impl App {
         let mis = unsafe { &mut *mis };
         let row_h = scale(ROW_LOGICAL_PX, self.dpi) as u32;
         mis.itemHeight = row_h;
+        let font = self.ensure_menu_font();
         let record = self.record_for(mis.itemData);
         crate::dbglog::log(&format!(
             "MEASURE CtlID={} itemID={} itemData={:#x} hit={:?} dpi={}",
@@ -734,7 +863,7 @@ impl App {
             self.dpi
         ));
         let text_w = match record {
-            Some(r) => self.measure_text_width(&r.text),
+            Some(r) => self.measure_text_width(font, &r.text),
             None => scale(220, self.dpi),
         };
         let icon_px = scale(crate::launcher::ICON_LOGICAL_PX, self.dpi);
@@ -747,15 +876,14 @@ impl App {
         mis.itemWidth = width as u32;
     }
 
-    fn measure_text_width(&self, text: &str) -> i32 {
-        // SAFETY: DC and stock font are released/deselected before return.
+    fn measure_text_width(&self, font: HFONT, text: &str) -> i32 {
+        // SAFETY: DC and font are released/deselected before return.
         unsafe {
             let dc = GetDC(Some(self.hwnd));
             if dc.is_invalid() {
                 return scale(160, self.dpi);
             }
-            let font = GetStockObject(SYSTEM_FONT);
-            let old = SelectObject(dc, font);
+            let old = SelectObject(dc, font.into());
             let wide: Vec<u16> = text.encode_utf16().collect();
             let mut size = windows::Win32::Foundation::SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
@@ -765,12 +893,14 @@ impl App {
         }
     }
 
-    fn on_draw(&self, dis: *const DRAWITEMSTRUCT) {
+    fn on_draw(&mut self, dis: *const DRAWITEMSTRUCT) {
         if dis.is_null() {
             return;
         }
         // SAFETY: the system hands us a valid DRAWITEMSTRUCT for the call.
         let dis = unsafe { &*dis };
+        let font = self.ensure_menu_font();
+        let theme = self.ensure_menu_theme();
         let record_opt = self.record_for(dis.itemData);
         crate::dbglog::log(&format!(
             "DRAW CtlID={} itemID={} itemData={:#x} state={:#x} rc=({},{},{},{}) hit={:?}",
@@ -801,11 +931,28 @@ impl App {
         };
 
         // SAFETY: all GDI objects used here are either borrowed from the
-        // DRAWITEMSTRUCT or stock/system objects that must not be deleted.
+        // DRAWITEMSTRUCT, cached here (not deleted), or stock objects.
         unsafe {
-            let _ = FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(bg));
-            let font = GetStockObject(SYSTEM_FONT);
-            let old = SelectObject(dis.hDC, font);
+            // Selected rows prefer the native Menu theme rendering
+            // (Win11 popup highlight); fall back to the classic color.
+            let themed = if selected && theme.0 != 0 {
+                let r = DrawThemeBackground(
+                    theme,
+                    dis.hDC,
+                    MENU_POPUPITEM.0,
+                    MPI_HOT.0,
+                    &dis.rcItem,
+                    None,
+                );
+                crate::dbglog::log(&format!("theme hot draw -> {r:?}"));
+                r.is_ok()
+            } else {
+                false
+            };
+            if !themed {
+                let _ = FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(bg));
+            }
+            let old = SelectObject(dis.hDC, font.into());
             SetBkMode(dis.hDC, TRANSPARENT);
             SetTextColor(dis.hDC, COLORREF(GetSysColor(fg)));
 

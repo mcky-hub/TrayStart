@@ -78,8 +78,67 @@ pub fn placement_for_point(point: POINT, work: RECT, dpi: u32) -> Placement {
     }
 }
 
-/// Build the native menu tree. Returns the root `HMENU`; destroying the
-/// root destroys all submenus (standard Win32 semantics).
+/// Choose popup alignment anchored to the tray icon's own rectangle
+/// (from `Shell_NotifyIconGetRect`), which is where the reference app
+/// anchors. The taskbar edge is detected by the tray rect sitting
+/// just outside the corresponding `rcWork` edge. `TPM_WORKAREA` lets
+/// the system flip the menu at screen boundaries (overflow tray,
+/// secondary monitors) when the anchored side has no room.
+pub fn placement_for_tray_rect(tray: RECT, work: RECT, dpi: u32) -> Placement {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_TOPALIGN, TPM_WORKAREA,
+    };
+    let near_bottom = tray.top >= work.bottom - 4;
+    let near_top = tray.bottom <= work.top + 4;
+    let near_left = tray.right <= work.left + 4;
+    let near_right = tray.left >= work.right - 4;
+    let (x, y, vertical, horizontal) = if near_bottom && !near_left && !near_right {
+        (tray.left, tray.top, TPM_BOTTOMALIGN, TPM_LEFTALIGN)
+    } else if near_top && !near_left && !near_right {
+        (tray.left, tray.bottom, TPM_TOPALIGN, TPM_LEFTALIGN)
+    } else if near_left {
+        // Vertical taskbar on the left: menu opens to its right,
+        // bottom-aligned with the icon.
+        (tray.right, tray.bottom, TPM_BOTTOMALIGN, TPM_LEFTALIGN)
+    } else if near_right {
+        (tray.left, tray.bottom, TPM_BOTTOMALIGN, TPM_RIGHTALIGN)
+    } else {
+        // Tray floats inside the work area (e.g. centered taskbar
+        // icons on a secondary display): fall back to point logic
+        // at the icon's center.
+        let center = POINT {
+            x: (tray.left + tray.right) / 2,
+            y: (tray.top + tray.bottom) / 2,
+        };
+        let p = placement_for_point(center, work, dpi);
+        return p;
+    };
+    Placement {
+        x,
+        y,
+        flags: (TPM_WORKAREA | vertical | horizontal).0,
+    }
+}
+
+/// A built menu tree: every `HMENU` created (root first, then
+/// submenus in creation order). The caller must destroy ALL of them
+/// (children first) — measured handle growth showed `DestroyMenu` on
+/// the root alone does not reliably free the submenus in this usage,
+/// leaking ~5 handles per popup open.
+pub struct BuiltMenu {
+    pub root: HMENU,
+    pub menus: Vec<HMENU>,
+}
+
+impl BuiltMenu {
+    pub fn destroy_all(&self) {
+        for menu in self.menus.iter().rev() {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(*menu) };
+        }
+    }
+}
+
+/// Build the native menu tree.
 // Boxing is load-bearing: dwItemData pointers must not move during build.
 #[allow(clippy::vec_box)]
 pub fn build_menu(
@@ -89,12 +148,13 @@ pub fn build_menu(
     dpi: u32,
     records: &mut Vec<Box<ItemRecord>>,
     actions: &mut HashMap<u32, PathBuf>,
-) -> Result<HMENU> {
+) -> Result<BuiltMenu> {
     let root = unsafe { CreatePopupMenu() }?;
+    let mut menus: Vec<HMENU> = vec![root];
     let icon_px = scale(ICON_LOGICAL_PX, dpi);
     let folder_icon = icons.folder_icon(windows_dir, icon_px).unwrap_or_default();
     let mut next_id: u32 = 1000;
-    build_into(
+    let result = build_into(
         root,
         nodes,
         icons,
@@ -103,8 +163,17 @@ pub fn build_menu(
         &mut next_id,
         records,
         actions,
-    )?;
-    Ok(root)
+        &mut menus,
+    );
+    match result {
+        Ok(()) => Ok(BuiltMenu { root, menus }),
+        Err(e) => {
+            for menu in menus.iter().rev() {
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(*menu) };
+            }
+            Err(e)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::vec_box)]
@@ -117,6 +186,7 @@ fn build_into(
     next_id: &mut u32,
     records: &mut Vec<Box<ItemRecord>>,
     actions: &mut HashMap<u32, PathBuf>,
+    menus: &mut Vec<HMENU>,
 ) -> Result<()> {
     // Position is the running index: InsertMenuItemW with by-position
     // inserts AT that index, so 0 would prepend and reverse the menu.
@@ -133,7 +203,8 @@ fn build_into(
             }
             MenuNode::Category { name, children } => {
                 let sub = unsafe { CreatePopupMenu() }?;
-                if let Err(e) = build_into(
+                menus.push(sub);
+                build_into(
                     sub,
                     children,
                     icons,
@@ -142,16 +213,10 @@ fn build_into(
                     next_id,
                     records,
                     actions,
-                ) {
-                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(sub) };
-                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(parent) };
-                    return Err(e);
-                }
+                    menus,
+                )?;
                 let ptr = push_record(records, name, folder_icon, true);
-                if let Err(e) = insert_owner_drawn(parent, Some(sub), id, ptr, pos as u32) {
-                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(sub) };
-                    return Err(e);
-                }
+                insert_owner_drawn(parent, Some(sub), id, ptr, pos as u32)?;
             }
         }
     }
@@ -290,6 +355,80 @@ mod tests {
         assert!(hit.is_category);
         assert!(find_record(&records, addr + 1).is_none());
         assert!(find_record(&records, 0).is_none());
+    }
+
+    #[test]
+    fn tray_rect_placement_each_edge() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            TPM_BOTTOMALIGN, TPM_RIGHTALIGN, TPM_TOPALIGN,
+        };
+        // Bottom taskbar, tray near left-center.
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let tray = RECT {
+            left: 1500,
+            top: 1040,
+            right: 1560,
+            bottom: 1080,
+        };
+        let p = placement_for_tray_rect(tray, work, 96);
+        assert_eq!((p.x, p.y), (1500, 1040));
+        assert_ne!(p.flags & TPM_BOTTOMALIGN.0, 0);
+        assert_eq!(p.flags & TPM_RIGHTALIGN.0, 0);
+        // Top taskbar.
+        let work_t = RECT {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tray_t = RECT {
+            left: 800,
+            top: 0,
+            right: 860,
+            bottom: 40,
+        };
+        let p = placement_for_tray_rect(tray_t, work_t, 96);
+        assert_eq!((p.x, p.y), (800, 40));
+        // TPM_TOPALIGN is 0x0000; assert by absence of BOTTOMALIGN.
+        assert_eq!(TPM_TOPALIGN.0, 0);
+        assert_eq!(p.flags & TPM_BOTTOMALIGN.0, 0);
+        // Left vertical taskbar.
+        let work_l = RECT {
+            left: 60,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tray_l = RECT {
+            left: 0,
+            top: 900,
+            right: 60,
+            bottom: 960,
+        };
+        let p = placement_for_tray_rect(tray_l, work_l, 96);
+        assert_eq!((p.x, p.y), (60, 960));
+        assert_ne!(p.flags & TPM_BOTTOMALIGN.0, 0);
+        // Right vertical taskbar.
+        let work_r = RECT {
+            left: 0,
+            top: 0,
+            right: 1860,
+            bottom: 1080,
+        };
+        let tray_r = RECT {
+            left: 1860,
+            top: 900,
+            right: 1920,
+            bottom: 960,
+        };
+        let p = placement_for_tray_rect(tray_r, work_r, 96);
+        assert_eq!((p.x, p.y), (1860, 960));
+        assert_ne!(p.flags & TPM_RIGHTALIGN.0, 0);
     }
 
     #[test]

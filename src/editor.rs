@@ -35,7 +35,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F2, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    VK_F2, VK_F6, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
@@ -51,9 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SIZE,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WM_DPICHANGED, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS,
+    WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -518,8 +518,19 @@ impl App {
             let proc: SUBCLASSPROC = Some(editor_subclass_proc);
             let _ = SetWindowSubclass(self.editor_list, proc, SUBCLASS_ID, ptr);
             let _ = SetWindowSubclass(self.editor_tree, proc, SUBCLASS_ID, ptr);
+            // Subclass toolbar buttons too, so Tab/F6 navigation works
+            // no matter which control currently has focus.
+            for button in &self.editor_buttons {
+                let _ = SetWindowSubclass(*button, proc, SUBCLASS_ID, ptr);
+            }
         }
 
+        // Match the system menu font in the panes.
+        let menu_font = self.ensure_menu_font();
+        let _ = send(self.editor_tree, WM_SETFONT, menu_font.0 as usize, 1);
+        let _ = send(self.editor_list, WM_SETFONT, menu_font.0 as usize, 1);
+
+        apply_dark_titlebar(hwnd);
         self.apply_editor_layout();
         self.refresh_editor(None);
         unsafe {
@@ -529,7 +540,7 @@ impl App {
         crate::dbglog::log("editor opened");
     }
 
-    fn apply_editor_layout(&self) {
+    pub(crate) fn apply_editor_layout(&self) {
         if !valid(self.editor_hwnd) || !valid(self.editor_tree) {
             return;
         }
@@ -573,6 +584,11 @@ impl App {
             }
             if valid(self.editor_tree) {
                 let _ = RemoveWindowSubclass(self.editor_tree, proc, SUBCLASS_ID);
+            }
+            for button in &self.editor_buttons {
+                if valid(*button) {
+                    let _ = RemoveWindowSubclass(*button, proc, SUBCLASS_ID);
+                }
             }
         }
         self.editor_hwnd = HWND::default();
@@ -1297,6 +1313,7 @@ impl App {
         };
         self.dialog = Some(Box::new(DialogState::new(hwnd, kind)));
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut App as isize) };
+        apply_dark_titlebar(hwnd);
         hwnd
     }
 
@@ -2020,6 +2037,28 @@ impl App {
                 let brush = unsafe { GetSysColorBrush(COLOR_WINDOW) };
                 Some(LRESULT(brush.0 as isize))
             }
+            WM_DPICHANGED => {
+                // SAFETY: lparam is the suggested RECT for the new DPI.
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER,
+                    );
+                }
+                let new_dpi = unsafe { GetDpiForWindow(hwnd) };
+                if new_dpi != 0 && new_dpi != self.dpi {
+                    self.dpi = new_dpi;
+                    self.icons.clear_all();
+                }
+                self.apply_editor_layout();
+                Some(LRESULT(0))
+            }
             WM_SIZE => {
                 self.apply_editor_layout();
                 Some(LRESULT(0))
@@ -2295,7 +2334,38 @@ impl App {
     }
 
     fn on_editor_key(&mut self, child: HWND, key: u32) -> bool {
-        if child != self.editor_tree && child != self.editor_list {
+        let is_pane = child == self.editor_tree || child == self.editor_list;
+        let is_button = self.editor_buttons.contains(&child);
+        if !is_pane && !is_button {
+            return false;
+        }
+        // Tab cycles focus (tree → list → toolbar); F6 toggles panes.
+        // (A plain window gets no automatic dialog-style Tab handling.)
+        if key == VK_TAB.0 as u32 {
+            let shift_state = unsafe { GetKeyState(VK_SHIFT.0 as i32) };
+            let backwards = shift_state < 0;
+            let mut order: Vec<HWND> = vec![self.editor_tree, self.editor_list];
+            order.extend(self.editor_buttons.iter().copied());
+            let current = unsafe { GetFocus() };
+            let next = match order.iter().position(|h| *h == current) {
+                Some(pos) if backwards => order[(pos + order.len() - 1) % order.len()],
+                Some(pos) => order[(pos + 1) % order.len()],
+                None if backwards => order[order.len() - 1],
+                None => order[0],
+            };
+            let _ = unsafe { SetFocus(Some(next)) };
+            return true;
+        }
+        if key == VK_F6.0 as u32 {
+            let target = if child == self.editor_list {
+                self.editor_tree
+            } else {
+                self.editor_list
+            };
+            let _ = unsafe { SetFocus(Some(target)) };
+            return true;
+        }
+        if !is_pane {
             return false;
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -2390,6 +2460,44 @@ extern "system" fn editor_subclass_proc(
         }
     }));
     result.unwrap_or(LRESULT(0))
+}
+
+/// Match the title bar to the Windows light/dark app theme using the
+/// documented `DWMWA_USE_IMMERSIVE_DARK_MODE` attribute. Reads the
+/// public `AppsUseLightTheme` personalization value; no undocumented
+/// APIs and no custom theming.
+pub(crate) fn apply_dark_titlebar(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    if !valid(hwnd) {
+        return;
+    }
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: value/size are valid writable buffers for the call.
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    let dark = res.0 == 0 && value == 0;
+    let flag: i32 = if dark { 1 } else { 0 };
+    // SAFETY: flag lives for the synchronous call; attribute is read-only here.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &flag as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
 }
 
 fn init_common_controls() {
