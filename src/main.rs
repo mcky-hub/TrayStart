@@ -8,6 +8,7 @@
 //! owner-drawn popup menus, and shell launching. See `PROJECT.md`.
 
 mod app;
+mod backup;
 mod db;
 mod dbglog;
 mod editor;

@@ -417,7 +417,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("TrayStart Settings", 460, 300, DialogKind::Settings);
+        let dlg = self.create_dialog("TrayStart Settings", 460, 364, DialogKind::Settings);
         if !valid_hwnd(dlg) {
             return;
         }
@@ -529,8 +529,76 @@ impl App {
             },
         );
 
-        let by = capture_y + row_h + scale(18, dpi);
-        let mut focus = vec![startup_check, hotkey_check, capture_edit];
+        // Backup & Restore section (Phase 5).
+        let section_y = capture_y + row_h + scale(16, dpi);
+        self.dialog_label(
+            dlg,
+            "Backup & Restore:",
+            RECT {
+                left: m,
+                top: section_y,
+                right: m + width,
+                bottom: section_y + row_h,
+            },
+        );
+        let backup_y = section_y + row_h + gap;
+        let backup_create = create_child_typed(
+            dlg,
+            windows::core::w!("BUTTON"),
+            "Create Backup",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+            33,
+            RECT {
+                left: m,
+                top: backup_y,
+                right: m + scale(140, dpi),
+                bottom: backup_y + row_h,
+            },
+        );
+        let backup_restore = create_child_typed(
+            dlg,
+            windows::core::w!("BUTTON"),
+            "Restore...",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+            34,
+            RECT {
+                left: m + scale(150, dpi),
+                top: backup_y,
+                right: m + scale(290, dpi),
+                bottom: backup_y + row_h,
+            },
+        );
+        let backup_status_y = backup_y + row_h + gap;
+        let latest = crate::backup::list_backups(&self.paths).first().map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        let backup_status = create_child_typed(
+            dlg,
+            windows::core::w!("STATIC"),
+            &latest
+                .as_ref()
+                .map(|n| format!("Latest backup: {n}"))
+                .unwrap_or_else(|| "No backups yet.".to_string()),
+            WS_CHILD.0 | WS_VISIBLE.0,
+            35,
+            RECT {
+                left: m,
+                top: backup_status_y,
+                right: m + width,
+                bottom: backup_status_y + row_h,
+            },
+        );
+
+        let by = backup_status_y + row_h + scale(16, dpi);
+        let mut focus = vec![
+            startup_check,
+            hotkey_check,
+            capture_edit,
+            backup_create,
+            backup_restore,
+        ];
         self.dialog_button(
             dlg,
             "OK",
@@ -559,6 +627,7 @@ impl App {
             state.settings_startup_check = startup_check;
             state.settings_hotkey_check = hotkey_check;
             state.settings_capture = capture_edit;
+            state.settings_status = backup_status;
             state.settings_target = initial_target;
             state.focus_order = focus;
         }

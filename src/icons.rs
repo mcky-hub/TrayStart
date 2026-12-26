@@ -53,6 +53,22 @@ impl IconCache {
         owned
     }
 
+    /// Destroy every cached icon (used after a restore swaps all files).
+    pub fn clear_all(&mut self) {
+        for (_, h) in self.apps.drain() {
+            // SAFETY: owned solely by this cache.
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+        }
+        for (_, h) in self.folder.drain() {
+            // SAFETY: same as above.
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+        }
+    }
+
     /// Drop any cached icon for `path` (e.g. after its target changed),
     /// destroying the owned `HICON`.
     pub fn invalidate(&mut self, path: &Path) {

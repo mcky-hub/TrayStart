@@ -16,7 +16,7 @@ can resume without the original conversation.
 | 2 — SQLite + shortcut management | **Complete (pending user approval)** |
 | 3 — Native Shortcut Editor | **Complete (pending user approval)** |
 | 4 — Settings, hotkey, startup, Explorer-restart hardening | **Complete (pending user approval)** |
-| 5 — Backup / recovery | Not started |
+| 5 — Backup / recovery | **Complete (pending user approval)** |
 | 6 — UI polish / performance | Not started |
 | 7 — Production-readiness audit / release hardening | Not started |
 
@@ -52,6 +52,7 @@ src/
 ├── dbglog.rs    opt-in diagnostic log (env TRAYSTART_DEBUG; local temp file)
 ├── editor.rs    native Shortcut Editor window, dialogs, drag-and-drop
 ├── settings.rs  Settings/About dialogs, Startup-folder autostart, global hotkey
+├── backup.rs    manual backup/restore, validation, marker-guarded swap, crash recovery
 ├── launcher.rs  HMENU tree construction (owner-drawn items), DPI scaling,
 │                pure popup-placement logic
 ├── model.rs     hardcoded prototype menu tree (Phase 1 only)
@@ -309,6 +310,45 @@ Phase 4 results (2026-12-26, after user approval of Phase 3):
   screenshot-verified centered. Startup-folder creation/removal in
   the real profile, hotkey conflicts against a real second app, and
   Explorer-restart recovery remain manual tests for the user.
+
+Phase 5 results (2026-12-26, after user approval of Phase 4):
+
+- Manual backup/restore in Settings (managed `backups\` only): backups
+  are timestamped folders with an online-API DB snapshot, copies of
+  all managed `.lnk`s, and a manifest written last; creation and
+  restore both check free disk space. Restore validates manifest
+  format/version, schema compatibility, DB integrity, and managed
+  file presence (warnings surfaced before proceeding), takes and
+  validates a pre-restore safety backup (aborts if that fails), then
+  performs a marker-guarded staged swap (phases in
+  `restore-marker.txt`): close DB → move old shortcuts aside → new
+  shortcuts in → old DB aside → new DB in → reopen/migrate/verify,
+  with rollback to the safety copies on any failure. `backups\` is
+  excluded from swaps/recursion (live shortcuts move to a distinct
+  `pre-restore-shortcuts` name inside the safety dir).
+- Crash recovery (`recover_interrupted`, runs before DB open) is
+  deterministic and idempotent for every swap boundary incl. marker
+  lag: completes forward where the new DB is already valid, rolls
+  back otherwise, and moves staging leftovers to
+  `backups\orphans-<ts>\` — nothing recoverable is ever deleted.
+  Restored settings are re-applied (hotkey re-registered gracefully,
+  startup reconciliation re-run, discrepancies reported in the
+  result message); the Startup-folder `.lnk` itself is not modified
+  by a restore.
+- `cargo fmt --check` — pass; `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test` — **41/41 pass**, adding: backup create/validate,
+  restore round-trip with safety backup, corrupt/incompatible
+  rejection with live data untouched, missing-`.lnk` warnings, and
+  fault-injection recovery tests for phases 1–5 (incl. corrupt-new-DB
+  rollback and idempotent re-runs).
+- `cargo build --release` — pass; exe 2.27 MB, SHA-256
+  `D976C48D804EDB4ED770F3D83D98B15640E29126A792B772ECED09A9F26D76A8`
+- Live verification against a temp data root (real data untouched):
+  Settings shows the Backup & Restore section; Create Backup made
+  `backup-20261226-091631`; the picker listed it selected; confirming
+  restore produced the success dialog naming the pre-restore safety
+  backup (`...-091653-prerestore`), with DB counts (5, 10) and
+  integrity `ok` afterwards.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the

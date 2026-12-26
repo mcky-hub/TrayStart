@@ -87,12 +87,13 @@ pub struct SeedShortcut {
 }
 
 pub struct Database {
-    conn: Connection,
+    /// `None` only transiently during restore (connection closed so the
+    /// DB file can be swapped), always reopened before further use.
+    conn: Option<Connection>,
 }
 
 impl Database {
-    pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+    fn setup_pragmas(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;\
              PRAGMA journal_mode = DELETE;\
@@ -106,20 +107,59 @@ impl Database {
                 "failed to enable SQLite foreign key enforcement".into(),
             ));
         }
-        Ok(Self { conn })
+        Ok(())
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::setup_pragmas(&conn)?;
+        Ok(Self { conn: Some(conn) })
+    }
+
+    /// Close the connection (restore swaps the DB file underneath).
+    pub fn close(&mut self) {
+        self.conn = None;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    pub fn reopen(&mut self, path: &Path) -> Result<()> {
+        let conn = Connection::open(path)?;
+        Self::setup_pragmas(&conn)?;
+        self.conn = Some(conn);
+        Ok(())
+    }
+
+    /// Consistent online snapshot of this database into `dest`
+    /// (rusqlite Backup API; dest is created/truncated).
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        let mut dst = Connection::open(dest)?;
+        let backup = rusqlite::backup::Backup::new(self.conn_ref(), &mut dst)?;
+        backup.run_to_completion(10, Duration::from_millis(5), None)?;
+        Ok(())
+    }
+
+    fn conn_ref(&self) -> &Connection {
+        self.conn.as_ref().expect("database connection is closed")
+    }
+
+    fn conn_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("database connection is closed")
     }
 
     /// `PRAGMA integrity_check` — true only when SQLite reports `ok`.
     pub fn integrity_ok(&self) -> Result<bool> {
         let report: String = self
-            .conn
+            .conn_ref()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         Ok(report == "ok")
     }
 
     pub fn user_version(&self) -> Result<i64> {
         Ok(self
-            .conn
+            .conn_ref()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
@@ -136,7 +176,7 @@ impl Database {
             )));
         }
         // version == 0: fresh database — apply v1 atomically.
-        let tx = self.conn.transaction()?;
+        let tx = self.conn_mut().transaction()?;
         tx.execute_batch(SCHEMA_V1)?;
         tx.commit()?;
         Ok(())
@@ -146,7 +186,7 @@ impl Database {
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let v = self
-            .conn
+            .conn_ref()
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![key],
@@ -157,7 +197,7 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
+        self.conn_ref().execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -173,16 +213,16 @@ impl Database {
 
     pub fn counts(&self) -> Result<(i64, i64)> {
         let cats: i64 = self
-            .conn
+            .conn_ref()
             .query_row("SELECT COUNT(*) FROM categories", [], |r| r.get(0))?;
         let shorts: i64 = self
-            .conn
+            .conn_ref()
             .query_row("SELECT COUNT(*) FROM shortcuts", [], |r| r.get(0))?;
         Ok((cats, shorts))
     }
 
     pub fn load_categories(&self) -> Result<Vec<CategoryRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn_ref().prepare(
             "SELECT id, name, parent_id, sort_order FROM categories \
              ORDER BY parent_id, sort_order, id",
         )?;
@@ -198,7 +238,7 @@ impl Database {
     }
 
     pub fn load_shortcuts(&self) -> Result<Vec<ShortcutRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn_ref().prepare(
             "SELECT id, category_id, display_name, lnk_filename, sort_order \
              FROM shortcuts ORDER BY category_id, sort_order, id",
         )?;
@@ -215,7 +255,9 @@ impl Database {
     }
 
     pub fn all_lnk_filenames(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare("SELECT lnk_filename FROM shortcuts")?;
+        let mut stmt = self
+            .conn_ref()
+            .prepare("SELECT lnk_filename FROM shortcuts")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
     }
@@ -224,12 +266,12 @@ impl Database {
     /// shared across categories and shortcuts in that scope so both can be
     /// interleaved by the launcher.
     pub fn next_order_in_scope(&self, parent: Option<i64>) -> Result<i64> {
-        let cat_max: i64 = self.conn.query_row(
+        let cat_max: i64 = self.conn_ref().query_row(
             "SELECT COALESCE(MAX(sort_order), -1) FROM categories WHERE parent_id IS ?1",
             params![parent],
             |r| r.get(0),
         )?;
-        let short_max: i64 = self.conn.query_row(
+        let short_max: i64 = self.conn_ref().query_row(
             "SELECT COALESCE(MAX(sort_order), -1) FROM shortcuts WHERE category_id IS ?1",
             params![parent],
             |r| r.get(0),
@@ -243,11 +285,11 @@ impl Database {
         parent_id: Option<i64>,
         sort_order: i64,
     ) -> Result<i64> {
-        self.conn.execute(
+        self.conn_ref().execute(
             "INSERT INTO categories(name, parent_id, sort_order) VALUES(?1, ?2, ?3)",
             params![name, parent_id, sort_order],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(self.conn_ref().last_insert_rowid())
     }
 
     pub fn insert_shortcut(
@@ -257,23 +299,23 @@ impl Database {
         lnk_filename: &str,
         sort_order: i64,
     ) -> Result<i64> {
-        self.conn.execute(
+        self.conn_ref().execute(
             "INSERT INTO shortcuts(category_id, display_name, lnk_filename, sort_order) \
              VALUES(?1, ?2, ?3, ?4)",
             params![category_id, display_name, lnk_filename, sort_order],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(self.conn_ref().last_insert_rowid())
     }
 
     pub fn delete_shortcut(&self, id: i64) -> Result<()> {
-        self.conn
+        self.conn_ref()
             .execute("DELETE FROM shortcuts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn get_category(&self, id: i64) -> Result<Option<CategoryRow>> {
         let row = self
-            .conn
+            .conn_ref()
             .query_row(
                 "SELECT id, name, parent_id, sort_order FROM categories WHERE id = ?1",
                 params![id],
@@ -292,7 +334,7 @@ impl Database {
 
     pub fn get_shortcut(&self, id: i64) -> Result<Option<ShortcutRow>> {
         let row = self
-            .conn
+            .conn_ref()
             .query_row(
                 "SELECT id, category_id, display_name, lnk_filename, sort_order \
                  FROM shortcuts WHERE id = ?1",
@@ -312,7 +354,7 @@ impl Database {
     }
 
     pub fn update_category_name(&self, id: i64, name: &str) -> Result<()> {
-        let changed = self.conn.execute(
+        let changed = self.conn_ref().execute(
             "UPDATE categories SET name = ?1 WHERE id = ?2",
             params![name, id],
         )?;
@@ -323,7 +365,7 @@ impl Database {
     }
 
     pub fn update_shortcut_display(&self, id: i64, display_name: &str) -> Result<()> {
-        let changed = self.conn.execute(
+        let changed = self.conn_ref().execute(
             "UPDATE shortcuts SET display_name = ?1 WHERE id = ?2",
             params![display_name, id],
         )?;
@@ -387,7 +429,7 @@ impl Database {
         let Some(other) = other else { return Ok(false) };
         entries.swap(index, other);
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn_mut().transaction()?;
         for (position, (k, node_id)) in entries.iter().enumerate() {
             let sql = match k {
                 NodeKind::Category => "UPDATE categories SET sort_order = ?1 WHERE id = ?2",
@@ -410,7 +452,9 @@ impl Database {
                 "UPDATE shortcuts SET category_id = ?1, sort_order = ?2 WHERE id = ?3"
             }
         };
-        let changed = self.conn.execute(sql, params![new_parent, order, id])?;
+        let changed = self
+            .conn_ref()
+            .execute(sql, params![new_parent, order, id])?;
         if changed != 1 {
             return Err(AppError::Message("node not found while moving".into()));
         }
@@ -423,7 +467,7 @@ impl Database {
     /// from disk *after* this succeeds; failures there are reconciled
     /// on the next startup.
     pub fn delete_category_subtree(&mut self, root_id: i64) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn_mut().transaction()?;
         let subtree: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare(
                 "WITH RECURSIVE subtree(id, depth) AS (\
@@ -469,7 +513,7 @@ impl Database {
         categories: &[SeedCategory],
         shortcuts: &[SeedShortcut],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn_mut().transaction()?;
         let mut category_ids: Vec<i64> = Vec::with_capacity(categories.len());
         for cat in categories {
             let parent_id = cat.parent_index.map(|i| category_ids[i]);
@@ -537,14 +581,14 @@ mod tests {
         let child = db.insert_category("Sub", Some(parent), 0).unwrap();
         // RESTRICT: deleting a parent that still has children must fail.
         assert!(
-            db.conn
+            db.conn_ref()
                 .execute("DELETE FROM categories WHERE id = ?1", params![parent])
                 .is_err()
         );
         // Self-parent check constraint.
         assert!(db.insert_category("Self", Some(child), 0).is_ok()); // id unknown pre-insert; row below proves check via manual insert
         assert!(
-            db.conn
+            db.conn_ref()
                 .execute(
                     "INSERT INTO categories(name, parent_id, sort_order) VALUES('Loop', 4242, 0)",
                     []

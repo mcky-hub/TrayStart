@@ -125,6 +125,14 @@ pub fn run() -> Result<()> {
     // database, then reconcile any interrupted file operations.
     let paths = AppPaths::resolve()?;
     paths.ensure_layout()?;
+    // Resolve any interrupted restore before touching the database.
+    let recovered = crate::backup::recover_interrupted(&paths).unwrap_or_else(|e| {
+        crate::dbglog::log(&format!("restore recovery failed (continuing): {e}"));
+        0
+    });
+    if recovered > 0 {
+        crate::dbglog::log(&format!("startup recovery performed {recovered} action(s)"));
+    }
     let db_existed = paths.db_file.is_file()
         && std::fs::metadata(&paths.db_file)
             .map(|m| m.len() > 0)

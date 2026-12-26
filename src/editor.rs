@@ -216,6 +216,7 @@ pub enum DialogKind {
     MoveTo { kind: NodeKind, id: i64 },
     Settings,
     About,
+    BackupPicker,
 }
 
 pub struct DialogState {
@@ -241,6 +242,9 @@ pub struct DialogState {
     pub settings_hotkey_check: HWND,
     pub settings_capture: HWND,
     pub settings_target: Option<crate::settings::Hotkey>,
+    pub settings_status: HWND,
+    pub backup_options: Vec<PathBuf>,
+    pub backup_target: Option<PathBuf>,
 }
 
 impl DialogState {
@@ -267,6 +271,9 @@ impl DialogState {
             settings_hotkey_check: HWND::default(),
             settings_capture: HWND::default(),
             settings_target: None,
+            settings_status: HWND::default(),
+            backup_options: Vec::new(),
+            backup_target: None,
         }
     }
 }
@@ -277,7 +284,7 @@ fn valid(hwnd: HWND) -> bool {
     !hwnd.is_invalid()
 }
 
-fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+pub(crate) fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     // SAFETY: messages are sent to our own controls with valid parameters.
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
 }
@@ -1802,6 +1809,38 @@ impl App {
                     let _ = unsafe { DestroyWindow(dlg) };
                 }
             }
+            33 => {
+                // Settings: Create Backup (dialog stays open).
+                if kind == DialogKind::Settings {
+                    match crate::backup::create_backup(&self.db, &self.paths) {
+                        Ok(dir) => {
+                            let name = dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if let Some(state) = &self.dialog {
+                                set_text(state.settings_status, &format!("Latest backup: {name}"));
+                            }
+                            show_info(
+                                self.editor_hwnd,
+                                "TrayStart",
+                                &format!("Backup created:\n{}", dir.display()),
+                            );
+                        }
+                        Err(e) => show_error(self.editor_hwnd, &format!("Backup failed:\n{e}")),
+                    }
+                }
+            }
+            34 => {
+                // Settings: Restore... (picker; closes Settings on success).
+                if kind == DialogKind::Settings
+                    && self.open_restore_picker()
+                    && let Some(state) = &self.dialog
+                {
+                    let dlg = state.hwnd;
+                    let _ = unsafe { DestroyWindow(dlg) };
+                }
+            }
             IDC_BROWSE_TARGET => {
                 if kind != DialogKind::NamePrompt {
                     let files = pick_files(self.editor_hwnd, false);
@@ -1879,6 +1918,47 @@ impl App {
                     DialogKind::About => {
                         if let Some(state) = &mut self.dialog {
                             state.accepted = true;
+                        }
+                    }
+                    DialogKind::BackupPicker => {
+                        let target = {
+                            let Some(state) = &self.dialog else { return };
+                            let sel = send(state.listbox, LB_GETCURSEL, 0, 0);
+                            if sel < 0 {
+                                show_error(dlg, "Select a backup first.");
+                                return;
+                            }
+                            state.backup_options.get(sel as usize).cloned()
+                        };
+                        let Some(target) = target else {
+                            show_error(dlg, "Select a backup first.");
+                            return;
+                        };
+                        let info = crate::backup::validate_backup(&target);
+                        if !info.is_valid() {
+                            show_error(
+                                dlg,
+                                &format!(
+                                    "This backup cannot be restored:\n{}",
+                                    info.errors.join("\n")
+                                ),
+                            );
+                            return;
+                        }
+                        if !info.warnings.is_empty()
+                            && !confirm(
+                                dlg,
+                                &format!(
+                                    "{}\n\nRestore this backup anyway?",
+                                    info.warnings.join("\n")
+                                ),
+                            )
+                        {
+                            return;
+                        }
+                        if let Some(state) = &mut self.dialog {
+                            state.accepted = true;
+                            state.backup_target = Some(target);
                         }
                     }
                 }
