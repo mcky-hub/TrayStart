@@ -504,6 +504,27 @@ Gap-closure verification (post-Phase-7 acceptance round):
   taskbar-edge/secondary-monitor placement, DPI 100 %/150 %/200 %
   pass, and the visual judgement of the themed selection highlight.
 
+Launch-semantics fix (final targeted round): launching resolves
+each `.lnk` itself and routes by compatibility — `CreateProcessW`
+only for existing `.exe`/`.com` targets (preserving the link's
+arguments, working directory, and stored show command via
+`STARTF_USESHOWWINDOW`); elevated shortcuts (header
+RunAsAdmin/RunWithHighestPrivilege bits) and all special/non-file
+targets (protocols, shell namespaces, .bat/.cmd/.msi, missing)
+go through `ShellExecuteExW` without TrayStart itself elevating.
+Measured handle retention: ShellExecute launches retain
+~113–123 handles each in-process regardless of
+`SEE_MASK_NOINHERITCLASS`/`NOHASL` flags (tested both; kept
+`fMask=0` with the finding documented in `launch.rs`); the
+CreateProcess path is flat after one-time warmup (149 → 282 →
+283 → 283 handles over three launches; WS 22.7 MB stable).
+Elevated routing verified by decision log + live attempt
+(notepad started only via the shell path; UAC consent itself is
+on the secure desktop and is a manual check). Nested mouse-click
+launching shares the proven single-return menu path with the
+root mouse test and nested keyboard test; a clean nested-mouse
+screenshot eluded automation due to harness foreground stealing.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,

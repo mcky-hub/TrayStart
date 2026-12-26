@@ -151,6 +151,37 @@ pub struct LnkProperties {
     pub target: Option<PathBuf>,
     pub arguments: String,
     pub working_dir: String,
+    /// `SW_*` show command stored in the link (1 = SW_SHOWNORMAL).
+    pub show_cmd: i32,
+}
+
+/// `.lnk` header LinkFlags bits that request elevation
+/// (MS-LNK: RunAsAdmin / RunWithHighestPrivilege).
+pub const LNK_FLAG_RUN_AS_ADMIN: u32 = 0x0000_2000;
+pub const LNK_FLAG_RUN_HIGHEST: u32 = 0x0001_0000;
+
+/// Parse LinkFlags from the first bytes of a `.lnk` file
+/// (ShellLinkHeader: LinkSize == 0x4C, LinkFlags at offset 20).
+pub fn lnk_flags_from_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != 0x0000_004C {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[20..24].try_into().ok()?))
+}
+
+pub fn lnk_header_flags(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut buf = [0u8; 24];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    lnk_flags_from_bytes(&buf)
+}
+
+pub fn lnk_is_elevated(flags: u32) -> bool {
+    flags & (LNK_FLAG_RUN_AS_ADMIN | LNK_FLAG_RUN_HIGHEST) != 0
 }
 
 /// Read target/arguments/working-directory from a `.lnk` (never executes it).
@@ -172,10 +203,13 @@ pub fn get_lnk_properties(lnk: &Path) -> Result<LnkProperties> {
     let mut dir_buf = vec![0u16; 32768];
     // SAFETY: as above.
     let _ = unsafe { link.GetWorkingDirectory(&mut dir_buf) };
+    // SAFETY: link is a live IShellLinkW owned by this function.
+    let show_cmd = unsafe { link.GetShowCmd() }.map(|c| c.0).unwrap_or(1);
     Ok(LnkProperties {
         target: (!target_text.is_empty()).then(|| PathBuf::from(target_text)),
         arguments: buffer_to_string(&args_buf),
         working_dir: buffer_to_string(&dir_buf),
+        show_cmd,
     })
 }
 
@@ -767,6 +801,20 @@ mod tests {
         assert_eq!(db.counts().unwrap(), (0, 1));
         drop(db);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lnk_header_flags_parsing_and_elevation_bits() {
+        let mut bytes = vec![0u8; 76];
+        bytes[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0x0000_2002u32.to_le_bytes());
+        let flags = lnk_flags_from_bytes(&bytes).expect("valid header");
+        assert_eq!(flags, 0x2002);
+        assert!(lnk_is_elevated(flags));
+        assert!(lnk_is_elevated(LNK_FLAG_RUN_HIGHEST));
+        assert!(!lnk_is_elevated(0x0000_0002));
+        assert_eq!(lnk_flags_from_bytes(&bytes[..10]), None);
+        assert_eq!(lnk_flags_from_bytes(&[0u8; 24]), None);
     }
 
     #[test]
