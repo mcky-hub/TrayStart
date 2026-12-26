@@ -244,8 +244,22 @@ Phase 3 fix (user manual test found three issues, all fixed):
 Verified live via Win32 automation against a temp data root:
 dialog center == editor center (570,380), and the category context
 menu appears at the clicked tree item with the correct items.
-28/28 tests, clippy/fetch clean; release exe SHA-256
-`7DA71DF2055221048F17F8D011023CD20D73EE65BD4CFAE12284E72EF6D6B4A1`.
+28/28 tests, clippy/fetch clean.
+
+Follow-up cosmetic fix (same user test round): dialog sizes are now
+specified as *client* sizes and converted with `AdjustWindowRectEx`,
+so title bar/borders no longer clip bottom/right controls at any
+DPI (name prompts had half-clipped buttons; Move To's listbox right
+edge was clipped). That verification also exposed two listbox bugs,
+now fixed: wrong style bit (`0x0010` = `LBS_OWNERDRAWFIXED` made the
+list render blank; correct `LBS_NOTIFY` is `0x0001`) and hand-written
+`LB_*` message literals that were off by one (`LB_ADDSTRING` is
+0x180, not 0x181 — inserts landed at index 0, reversing the Move To
+list and breaking selection; crate constants are used now).
+Screenshot-verified: name dialog buttons fully visible, Move To list
+shows (Root) selected with correct hierarchy order inside the frame.
+Release exe SHA-256
+`8B8579EE43EBEC0AF508901433CE1F7FE389975437C359E0E861244E0F3D80F7`.
 
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the

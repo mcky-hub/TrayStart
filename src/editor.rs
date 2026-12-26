@@ -41,9 +41,10 @@ use windows::Win32::UI::Shell::{
     RemoveWindowSubclass, SUBCLASSPROC, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetMessageW, GetParent, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    HMENU, HWND_TOP, IDC_ARROW, IsWindow, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW,
+    AdjustWindowRectEx, CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW,
+    GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IsWindow, LB_ADDSTRING,
+    LB_GETCOUNT, LB_GETCURSEL, LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW,
     MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
     MINMAXINFO, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
@@ -1179,7 +1180,28 @@ impl App {
         };
         let _ = unsafe { RegisterClassW(&wc) };
         let dpi = self.editor_dpi();
-        let (w, h) = (scale(width_logical, dpi), scale(height_logical, dpi));
+        // Width/height arguments are the desired CLIENT size (controls are
+        // laid out in client coordinates); convert to the window size that
+        // yields exactly that client area, title bar and borders included.
+        // Skipping this conversion clips bottom/right controls.
+        let style = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0);
+        let (w, h) = {
+            let client_w = scale(width_logical, dpi);
+            let client_h = scale(height_logical, dpi);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: client_w,
+                bottom: client_h,
+            };
+            // SAFETY: rect is a valid in/out RECT for the conversion.
+            let ok = unsafe { AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE(0)) };
+            if ok.is_ok() {
+                (rect.right - rect.left, rect.bottom - rect.top)
+            } else {
+                (client_w, client_h)
+            }
+        };
         let owner = if valid(self.editor_hwnd) {
             self.editor_hwnd
         } else {
@@ -1207,7 +1229,7 @@ impl App {
                 WINDOW_EX_STYLE(0),
                 w!("TrayStartDialog"),
                 PCWSTR(title_w.as_ptr()),
-                WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0),
+                style,
                 dlg_x,
                 dlg_y,
                 w,
@@ -1580,7 +1602,7 @@ impl App {
             dlg,
             w!("LISTBOX"),
             "",
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | 0x0010, /* LBS_NOTIFY */
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | 0x0001, /* LBS_NOTIFY (0x0010 would be LBS_OWNERDRAWFIXED = blank list) */
             20,
             RECT {
                 left: m,
@@ -1590,17 +1612,23 @@ impl App {
             },
         );
         let root_text = wide_str("(Root)");
-        let _ = send(
+        let r0 = send(
             listbox,
-            0x0181, /* LB_ADDSTRING */
+            LB_ADDSTRING, /* LB_ADDSTRING */
             0,
             root_text.as_ptr() as isize,
         );
+        crate::dbglog::log(&format!("move-to LB_ADDSTRING (Root) -> {r0}"));
         for (_, label) in &flat {
             let w = wide_str(label);
-            let _ = send(listbox, 0x0181, 0, w.as_ptr() as isize);
+            let r = send(listbox, LB_ADDSTRING, 0, w.as_ptr() as isize);
+            crate::dbglog::log(&format!("move-to LB_ADDSTRING {label:?} -> {r}"));
         }
-        let _ = send(listbox, 0x018E /* LB_SETCURSEL */, 0, 0);
+        let _ = send(listbox, LB_SETCURSEL, 0, 0);
+        crate::dbglog::log(&format!(
+            "move-to listbox item count={}",
+            send(listbox, LB_GETCOUNT, 0, 0)
+        ));
         let by = m + list_h + scale(10, dpi);
         let row_h = scale(24, dpi);
         let mut focus = vec![listbox];
@@ -1804,7 +1832,7 @@ impl App {
         if !valid(state.listbox) {
             return None;
         }
-        let sel = send(state.listbox, 0x0188 /* LB_GETCURSEL */, 0, 0);
+        let sel = send(state.listbox, LB_GETCURSEL, 0, 0);
         if sel < 0 {
             return None;
         }
