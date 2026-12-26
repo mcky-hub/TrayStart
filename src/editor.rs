@@ -967,6 +967,12 @@ impl App {
     /// Node acted on by Edit/Delete/Move/Reorder: the list selection when
     /// the list has focus, otherwise the tree's selected category.
     fn active_node(&self) -> Option<(NodeKind, i64)> {
+        crate::dbglog::log(&format!(
+            "active_node focus_list={} list_row={:?} tree_cat={:?}",
+            self.editor_focus_list,
+            self.list_selected_row(),
+            self.tree_selected_category()
+        ));
         if self.editor_focus_list
             && let Some(row) = self.list_selected_row()
         {
@@ -2573,7 +2579,14 @@ extern "system" fn editor_subclass_proc(
                 }
             }
             WM_SETFOCUS => {
-                app.editor_focus_list = hwnd == app.editor_list;
+                // Only pane focus counts: the toolbar buttons share
+                // this subclass proc, and their WM_SETFOCUS used to
+                // reset editor_focus_list to false — so clicking a
+                // shortcut in the list and then Edit acted on the
+                // tree's category instead of the shortcut.
+                if hwnd == app.editor_list || hwnd == app.editor_tree {
+                    app.editor_focus_list = hwnd == app.editor_list;
+                }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
             _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },

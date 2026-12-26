@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,539,520 bytes
-  (2.42 MB, static CRT, v1.0.1), SHA-256
-  `33386B91523539DA9DE70E05790A0465BAAEA84B269A32D738EBB3031E8202DF`.
+- `cargo build --release` — pass; final exe 2,541,568 bytes
+  (2.42 MB, static CRT, v1.0.2), SHA-256
+  `0BE26497E77D784B2B8D956F8567862EA14B6ED000938403B1425FB09BEE4B06`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -543,6 +543,23 @@ shows `Version 1.0.1` / `Made by Mcky`; embedded File/Product
 version is 1.0.1.0. Gates: fmt/clippy clean, 47/47 tests,
 `cargo audit` clean (34 crates).
 
+v1.0.2 fixes (2026-12-26, user-reported): (1) Editor toolbar Edit
+acted on the tree category even when a shortcut was selected in
+the right pane. Cause: toolbar buttons share the pane subclass
+proc, and a button's `WM_SETFOCUS` reset `editor_focus_list` to
+false before the command ran, so `active_node()` fell back to the
+tree category (double-click/F2 bypassed the flag and worked).
+The subclass now only updates the flag for tree/list focus.
+Verified live on a temp DB: category→Edit=Rename; shortcut
+selected→Edit=Shortcut Properties (screenshot), Move To and
+Delete (confirm named the shortcut) likewise target the shortcut.
+(2) About dialog: embedded app icon shown top-right (fresh
+`LoadImageW` of resource 1, destroyed after close; skipped on
+failure), text label narrowed to avoid it, dialog slightly
+taller. Version bumped to 1.0.2 (About text and embedded
+File/ProductVersion 1.0.2.0). Gates: fmt/clippy clean, 47/47
+tests, `cargo audit` clean (34 crates).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -574,7 +591,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.1): .\dist\TrayStart.exe
+# Release copy (v1.0.2): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
