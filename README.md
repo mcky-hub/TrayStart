@@ -1,5 +1,6 @@
 # ↑ TrayStart
 
+![Shortcut Editor](docs/images/editor.png)
 **Your apps, one click from the system tray.**
 
 TrayStart is a lightweight native Windows 11 system-tray application launcher
@@ -86,7 +87,6 @@ TrayStart was inspired by [Quick Pop Menu](https://en.michaeluno.jp/quick-pop-me
 Having used and appreciated Quick Pop Menu, I wanted to create a modern, lightweight alternative for Windows 11, with an emphasis on reliable single-click launching, native performance and ease of use.
 My sincere thanks to Michael Uno for creating the original application that inspired this project.
 TrayStart is an independently developed, open-source project and is not affiliated with or endorsed by Michael Uno.
-![Shortcut Editor](docs/images/editor.png)
 
 ## License
 
