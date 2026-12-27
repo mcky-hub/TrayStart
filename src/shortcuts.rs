@@ -311,7 +311,7 @@ fn slugify(base: &str) -> String {
     }
 }
 
-fn unique_filename(base: &str, dir: &Path) -> String {
+fn unique_filename(base: &str, dir: &Path, ext: &str) -> String {
     let slug = slugify(base);
     loop {
         let n = NAME_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -319,7 +319,7 @@ fn unique_filename(base: &str, dir: &Path) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let name = format!("{slug}-{}-{nanos:x}-{n}.lnk", std::process::id());
+        let name = format!("{slug}-{}-{nanos:x}-{n}.{ext}", std::process::id());
         if !dir.join(&name).exists() {
             return name;
         }
@@ -337,11 +337,11 @@ fn sync_file(path: &Path) -> Result<()> {
 
 /// Run `create` against a staged temp file, flush it, then rename it to a
 /// unique final name in the managed shortcuts directory.
-fn write_managed_file<F>(paths: &AppPaths, slug_base: &str, create: F) -> Result<String>
+fn write_managed_file<F>(paths: &AppPaths, slug_base: &str, ext: &str, create: F) -> Result<String>
 where
     F: FnOnce(&Path) -> Result<()>,
 {
-    let filename = unique_filename(slug_base, &paths.shortcuts_dir);
+    let filename = unique_filename(slug_base, &paths.shortcuts_dir, ext);
     let temp = paths.incoming_dir.join(&filename);
     let final_path = paths.shortcuts_dir.join(&filename);
     let result = create(&temp).and_then(|()| sync_file(&temp));
@@ -397,7 +397,7 @@ pub fn import_exe(
         )));
     }
     let display = display_name_for(exe, display_name);
-    let filename = write_managed_file(paths, &display, |temp| {
+    let filename = write_managed_file(paths, &display, "lnk", |temp| {
         create_lnk_from_exe(exe, temp, Some(&display))
     })?;
     let order = db.next_order_in_scope(category_id)?;
@@ -439,7 +439,7 @@ pub fn import_lnk(
     }
     let display = display_name_for(source, display_name);
     let expected_len = metadata.len();
-    let filename = write_managed_file(paths, &display, |temp| {
+    let filename = write_managed_file(paths, &display, "lnk", |temp| {
         let copied = std::fs::copy(source, temp)?;
         if copied != expected_len {
             return Err(AppError::Message(format!(
@@ -452,6 +452,145 @@ pub fn import_lnk(
 
     let assessment = assess_lnk(source);
     let warning = warning_for(&assessment);
+
+    let order = db.next_order_in_scope(category_id)?;
+    match db.insert_shortcut(category_id, &display, &filename, order) {
+        Ok(id) => Ok(ImportOutcome {
+            id,
+            lnk_filename: filename,
+            warning,
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(paths.shortcuts_dir.join(&filename));
+            Err(e)
+        }
+    }
+}
+
+// --- internet shortcuts (.url) ---------------------------------------------
+
+/// First `Key=value` value in an Internet Shortcut file body
+/// (case-insensitive key, surrounding whitespace trimmed).
+/// Decoded lossily — keys/URLs of interest are ASCII.
+fn url_file_value(bytes: &[u8], key: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// The `URL=` target inside a .url file, if present and non-empty.
+pub fn get_url_target(path: &Path) -> Option<String> {
+    url_file_value(&std::fs::read(path).ok()?, "URL")
+}
+
+/// The `IconFile=` value inside a .url file, if present.
+pub fn url_icon_file(path: &Path) -> Option<String> {
+    url_file_value(&std::fs::read(path).ok()?, "IconFile")
+}
+
+/// User-facing warning for a .url import, mirroring `.lnk` warnings.
+pub fn url_warning(path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) if url_file_value(&bytes, "URL").is_some() => None,
+        Ok(_) => Some(
+            "No URL entry was found; the file was copied unchanged and may not open anything."
+                .to_string(),
+        ),
+        Err(e) => Some(format!(
+            "The file could not be read ({e}); it was copied unchanged."
+        )),
+    }
+}
+
+/// Import-warning dispatch by file type (.lnk via COM assessment,
+/// .url via URL= presence). None for other types.
+pub fn import_warning_for(path: &Path) -> Option<String> {
+    if has_extension(path, "url") {
+        url_warning(path)
+    } else if has_extension(path, "lnk") {
+        warning_for(&assess_lnk(path))
+    } else {
+        None
+    }
+}
+
+/// Rewrite only the `URL=` line of a managed .url file, preserving
+/// every other byte (operate on raw bytes split by '\n').
+pub fn update_url_target(path: &Path, url: &str) -> Result<()> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(AppError::Message("URL must not be empty.".to_string()));
+    }
+    let mut bytes = std::fs::read(path)?;
+    let mut replaced = false;
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + url.len());
+    for (i, raw_line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let key = line.split(|b| *b == b'=').next().unwrap_or(line);
+        let key_text = String::from_utf8_lossy(key);
+        if !replaced && key_text.trim().eq_ignore_ascii_case("URL") && line.contains(&b'=') {
+            out.extend_from_slice(format!("URL={url}\r").as_bytes());
+            replaced = true;
+        } else {
+            out.extend_from_slice(raw_line);
+        }
+    }
+    if !replaced {
+        out.extend_from_slice(format!("\r\nURL={url}\r\n").as_bytes());
+    }
+    bytes = out;
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
+/// Import an Internet Shortcut (.url) by copying it byte-for-byte
+/// into managed storage (never executed). Launching the managed
+/// copy goes through ShellExecuteExW (see launch routing).
+pub fn import_url(
+    db: &Database,
+    paths: &AppPaths,
+    source: &Path,
+    category_id: Option<i64>,
+    display_name: Option<&str>,
+) -> Result<ImportOutcome> {
+    if !has_extension(source, "url") {
+        return Err(AppError::Message(format!(
+            "not a .url file: {}",
+            source.display()
+        )));
+    }
+    let metadata = std::fs::metadata(source)?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(AppError::Message(format!(
+            "shortcut does not exist or is empty: {}",
+            source.display()
+        )));
+    }
+    let display = display_name_for(source, display_name);
+    let expected_len = metadata.len();
+    let filename = write_managed_file(paths, &display, "url", |temp| {
+        let copied = std::fs::copy(source, temp)?;
+        if copied != expected_len {
+            return Err(AppError::Message(format!(
+                "copy of {} was incomplete ({copied} of {expected_len} bytes)",
+                source.display()
+            )));
+        }
+        Ok(())
+    })?;
+
+    let warning = url_warning(source);
 
     let order = db.next_order_in_scope(category_id)?;
     match db.insert_shortcut(category_id, &display, &filename, order) {
@@ -484,7 +623,7 @@ fn collect_seed(
         *counter += 1;
         match node {
             MenuNode::App { name, path } => {
-                let filename = write_managed_file(paths, name, |temp| {
+                let filename = write_managed_file(paths, name, "lnk", |temp| {
                     create_lnk_from_exe(path, temp, Some(name))
                 })?;
                 created_files.push(paths.shortcuts_dir.join(&filename));
@@ -799,6 +938,57 @@ mod tests {
         let managed = paths.shortcuts_dir.join(&outcome.lnk_filename);
         assert_eq!(std::fs::read(&managed).unwrap(), bytes);
         assert_eq!(db.counts().unwrap(), (0, 1));
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_url_copies_bytes_parses_and_updates_target() {
+        let (root, paths, db) = setup("url");
+        let source = root.join("Elden Ring.url");
+        let body = "[InternetShortcut]\r\nURL=steam://rungameid/1245620\r\nIconIndex=0\r\n";
+        std::fs::write(&source, body).unwrap();
+
+        let outcome = import_url(&db, &paths, &source, None, None).unwrap();
+        assert!(outcome.warning.is_none());
+        assert!(outcome.lnk_filename.ends_with(".url"), "{outcome:?}");
+        let managed = paths.shortcuts_dir.join(&outcome.lnk_filename);
+        assert_eq!(std::fs::read(&managed).unwrap(), body.as_bytes());
+        assert_eq!(
+            get_url_target(&managed).as_deref(),
+            Some("steam://rungameid/1245620")
+        );
+        assert_eq!(db.counts().unwrap(), (0, 1));
+        assert_eq!(db.load_shortcuts().unwrap()[0].display_name, "Elden Ring");
+
+        // Duplicate display name in same scope: rejected, no orphan file.
+        assert!(import_url(&db, &paths, &source, None, None).is_err());
+        let managed_files: Vec<_> = std::fs::read_dir(&paths.shortcuts_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert_eq!(managed_files.len(), 1);
+
+        // Target rewrite preserves the other lines exactly.
+        update_url_target(&managed, "https://example.com/game").unwrap();
+        let updated = String::from_utf8(std::fs::read(&managed).unwrap()).unwrap();
+        assert_eq!(
+            updated,
+            "[InternetShortcut]\r\nURL=https://example.com/game\r\nIconIndex=0\r\n"
+        );
+        assert!(update_url_target(&managed, "  ").is_err());
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_url_without_url_entry_warns() {
+        let (root, paths, db) = setup("urlwarn");
+        let source = root.join("broken.url");
+        std::fs::write(&source, "[InternetShortcut]\r\nIconIndex=0\r\n").unwrap();
+        let outcome = import_url(&db, &paths, &source, None, None).unwrap();
+        assert!(outcome.warning.unwrap().contains("No URL entry"));
         drop(db);
         let _ = std::fs::remove_dir_all(root);
     }

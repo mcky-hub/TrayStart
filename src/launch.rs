@@ -264,5 +264,10 @@ mod tests {
         std::fs::write(&bat, "@echo off\r\n").unwrap();
         assert!(matches!(make_plan(&bat), Plan::Shell(_)));
         let _ = std::fs::remove_file(bat);
+        // Internet shortcut -> Shell fallback (opens in browser/Steam).
+        let url = std::env::temp_dir().join("traystart-plan-test.url");
+        std::fs::write(&url, "[InternetShortcut]\r\nURL=https://example.com\r\n").unwrap();
+        assert!(matches!(make_plan(&url), Plan::Shell(_)));
+        let _ = std::fs::remove_file(url);
     }
 }

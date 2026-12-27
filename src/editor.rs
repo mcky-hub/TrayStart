@@ -1255,10 +1255,9 @@ impl App {
                     Ok(_) => totals.imported += 1,
                     Err(e) => totals.errors.push(format!("{label}: {e}")),
                 }
-            } else if ext == "lnk" {
-                let assessment = shortcuts::assess_lnk(file);
+            } else if ext == "lnk" || ext == "url" {
                 if confirm_warnings
-                    && let Some(warning) = shortcuts::warning_for(&assessment)
+                    && let Some(warning) = shortcuts::import_warning_for(file)
                     && !confirm(
                         self.editor_hwnd,
                         &format!("{warning}\n\nCopy this shortcut unchanged anyway?"),
@@ -1267,13 +1266,18 @@ impl App {
                     totals.skipped += 1;
                     continue;
                 }
-                match shortcuts::import_lnk(&self.db, &self.paths, file, dest, None) {
+                let outcome = if ext == "url" {
+                    shortcuts::import_url(&self.db, &self.paths, file, dest, None)
+                } else {
+                    shortcuts::import_lnk(&self.db, &self.paths, file, dest, None)
+                };
+                match outcome {
                     Ok(_) => totals.imported += 1,
                     Err(e) => totals.errors.push(format!("{label}: {e}")),
                 }
             } else {
                 totals.errors.push(format!(
-                    "{label}: unsupported file type (only .exe and .lnk)"
+                    "{label}: unsupported file type (only .exe, .lnk and .url)"
                 ));
             }
         }
@@ -1396,12 +1400,7 @@ impl App {
         scan.root.collect_files(&mut all_files);
         let warned: Vec<PathBuf> = all_files
             .iter()
-            .filter(|f| {
-                f.extension()
-                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))
-                    .unwrap_or(false)
-                    && shortcuts::warning_for(&shortcuts::assess_lnk(f)).is_some()
-            })
+            .filter(|f| shortcuts::import_warning_for(f).is_some())
             .cloned()
             .collect();
         let mut totals = ImportTotals::default();
@@ -1699,13 +1698,28 @@ impl App {
             _ => return,
         };
         let managed = self.paths.shortcuts_dir.join(&row.lnk_filename);
-        let props = shortcuts::get_lnk_properties(&managed).unwrap_or_default();
+        // Internet shortcuts have no COM properties: show Name + URL
+        // only (args/workdir/browse disabled below) and rewrite just
+        // the URL= line on save.
+        let is_url = managed
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("url"))
+            .unwrap_or(false);
+        let props = if is_url {
+            shortcuts::LnkProperties::default()
+        } else {
+            shortcuts::get_lnk_properties(&managed).unwrap_or_default()
+        };
         let original_bytes = std::fs::read(&managed).unwrap_or_default();
-        let original_target = props
-            .target
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let original_target = if is_url {
+            shortcuts::get_url_target(&managed).unwrap_or_default()
+        } else {
+            props
+                .target
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
 
         let dpi = self.editor_dpi();
         let dlg = self.create_dialog(
@@ -1753,7 +1767,7 @@ impl App {
         let y2 = m + row_h + gap;
         self.dialog_label(
             dlg,
-            "Target:",
+            if is_url { "URL:" } else { "Target:" },
             RECT {
                 left: m,
                 top: y2,
@@ -1838,14 +1852,26 @@ impl App {
             },
         );
 
+        if is_url {
+            // SAFETY: our own controls.
+            unsafe {
+                let _ = EnableWindow(target_browse, false);
+                let _ = EnableWindow(args_edit, false);
+                let _ = EnableWindow(workdir_edit, false);
+            }
+        }
         let by = y4 + row_h + scale(14, dpi);
-        let mut focus = vec![
-            name_edit,
-            target_edit,
-            target_browse,
-            args_edit,
-            workdir_edit,
-        ];
+        let mut focus = if is_url {
+            vec![name_edit, target_edit]
+        } else {
+            vec![
+                name_edit,
+                target_edit,
+                target_browse,
+                args_edit,
+                workdir_edit,
+            ]
+        };
         self.dialog_button(
             dlg,
             "OK",
@@ -1895,13 +1921,18 @@ impl App {
         };
         // Apply to the managed copy first; roll the file bytes back if
         // the database update fails so file and DB stay consistent.
-        let apply = shortcuts::update_lnk_properties(
-            &managed,
-            Some(&state.result_target),
-            Some(&state.result_args),
-            Some(&state.result_workdir),
-        )
-        .and_then(|()| self.db.update_shortcut_display(shortcut_id, &name));
+        let apply = if is_url {
+            shortcuts::update_url_target(&managed, &state.result_target)
+                .and_then(|()| self.db.update_shortcut_display(shortcut_id, &name))
+        } else {
+            shortcuts::update_lnk_properties(
+                &managed,
+                Some(&state.result_target),
+                Some(&state.result_args),
+                Some(&state.result_workdir),
+            )
+            .and_then(|()| self.db.update_shortcut_display(shortcut_id, &name))
+        };
         match apply {
             Ok(()) => {
                 self.icons.invalidate(&managed);
@@ -2241,12 +2272,31 @@ impl App {
                             return;
                         }
                         if let DialogKind::ShortcutProps { .. } = kind {
+                            // .url targets are URLs, not filesystem
+                            // paths: no existence check, but must be
+                            // non-empty.
+                            let is_url_props =
+                                if let DialogKind::ShortcutProps { shortcut_id } = kind {
+                                    self.db
+                                        .get_shortcut(shortcut_id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.lnk_filename.to_lowercase().ends_with(".url"))
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                            if is_url_props && target.trim().is_empty() {
+                                show_error(dlg, "URL cannot be empty.");
+                                return;
+                            }
                             let original = self
                                 .dialog
                                 .as_ref()
                                 .map(|s| s.original_target.clone())
                                 .unwrap_or_default();
-                            if !target.trim().is_empty()
+                            if !is_url_props
+                                && !target.trim().is_empty()
                                 && target.trim() != original
                                 && !Path::new(target.trim()).exists()
                                 && !confirm(dlg, "The target does not exist. Save anyway?")
@@ -2554,10 +2604,13 @@ impl App {
                     &mut hit as *mut LVHITTESTINFO as isize,
                 );
                 if index >= 0 {
+                    // Select AND focus the clicked item: setting only
+                    // LVIS_SELECTED left the focus rectangle on the
+                    // first row while actions targeted the clicked row.
                     let item = LVITEMW {
                         mask: LVIF_STATE,
-                        state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0002),
-                        stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0002),
+                        state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0003), /* LVIS_FOCUSED | LVIS_SELECTED */
+                        stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0003),
                         iItem: index as i32,
                         ..Default::default()
                     };
@@ -3054,7 +3107,9 @@ fn scan_folder_tree(root: &Path) -> FolderScan {
                 .extension()
                 .map(|e| {
                     let e = e.to_string_lossy();
-                    e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk")
+                    e.eq_ignore_ascii_case("exe")
+                        || e.eq_ignore_ascii_case("lnk")
+                        || e.eq_ignore_ascii_case("url")
                 })
                 .unwrap_or(false);
             if supported && path.is_file() {
@@ -3076,7 +3131,7 @@ fn scan_folder_tree(root: &Path) -> FolderScan {
 
 fn pick_files(owner: HWND, multi: bool) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; 32768];
-    let filter_text: Vec<u16> = "Executable (*.exe)\0*.exe\0Shortcut (*.lnk)\0*.lnk\0All supported (*.exe;*.lnk)\0*.exe;*.lnk\0\0"
+    let filter_text: Vec<u16> = "Executable (*.exe)\0*.exe\0Shortcut (*.lnk)\0*.lnk\0Internet Shortcut (*.url)\0*.url\0All supported (*.exe;*.lnk;*.url)\0*.exe;*.lnk;*.url\0\0"
         .encode_utf16()
         .collect();
     let title = wide_str("Select shortcuts to add");
@@ -3086,7 +3141,7 @@ fn pick_files(owner: HWND, multi: bool) -> Vec<PathBuf> {
     ofn.hwndOwner = owner;
     ofn.hInstance = hinstance().unwrap_or_default();
     ofn.lpstrFilter = PCWSTR(filter_text.as_ptr());
-    ofn.nFilterIndex = 3;
+    ofn.nFilterIndex = 4;
     ofn.lpstrFile = PWSTR(buffer.as_mut_ptr());
     ofn.nMaxFile = buffer.len() as u32;
     ofn.lpstrTitle = PCWSTR(title.as_ptr());
@@ -3280,6 +3335,7 @@ mod tests {
             "Games/tool.exe",
             "Games/notes.md",
             "Games/Deep/deep.lnk",
+            "Games/web.URL",
             "junk-only/data.bin",
         ] {
             std::fs::write(base.join(rel), b"x").unwrap();
@@ -3302,11 +3358,11 @@ mod tests {
             .iter()
             .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(games_files, vec!["game.EXE", "tool.exe"]);
+        assert_eq!(games_files, vec!["game.EXE", "tool.exe", "web.URL"]);
         assert_eq!(games.children.len(), 1);
         assert_eq!(games.children[0].name, "Deep");
         assert_eq!(games.children[0].files.len(), 1);
-        assert_eq!(scan.root.file_count(), 5);
+        assert_eq!(scan.root.file_count(), 6);
         assert_eq!(scan.root.folder_count(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }

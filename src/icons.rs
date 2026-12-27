@@ -97,6 +97,26 @@ impl IconCache {
     }
 
     fn extract_uncached(&self, path: &Path, icon_px: i32) -> Option<HICON> {
+        // Internet shortcuts may name an explicit icon file.
+        let is_url = path
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("url"))
+            .unwrap_or(false);
+        if is_url && let Some(icon_file) = crate::shortcuts::url_icon_file(path) {
+            let icon_path = {
+                let p = PathBuf::from(&icon_file);
+                if p.is_absolute() {
+                    p
+                } else {
+                    path.parent().map(|d| d.join(&p)).unwrap_or(p)
+                }
+            };
+            if let Some(icon) = extract_exe_icon(&icon_path, icon_px)
+                .or_else(|| extract_sh_get_file_info(&icon_path))
+            {
+                return Some(icon);
+            }
+        }
         let is_lnk = path
             .extension()
             .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))

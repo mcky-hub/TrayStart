@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,597,888 bytes
-  (2.48 MB, static CRT, v1.0.5), SHA-256
-  `748077A3686C19A97B6B0F15D10FE1B36F2C73472086733619A97A8D4B901525`.
+- `cargo build --release` — pass; final exe 2,610,176 bytes
+  (2.49 MB, static CRT, v1.0.6), SHA-256
+  `2B5B633F23BCC0AFF59B1EE01B8EEF0BE7C3A8C94F7DECD5DFA7A3438BDCA4C4`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -612,6 +612,30 @@ mouse — synthetic input in the harness does not reliably reach
 the list-view. The PDF guide's Add Folder text is stale
 (flat-import wording) until regenerated.
 
+v1.0.6 (2026-12-27, user-reported): (1) List-view context menus
+left the focus rectangle on the first row while actions targeted
+the right-clicked row. The `NM_RCLICK` handler now sets
+`LVIS_SELECTED | LVIS_FOCUSED` on the clicked item so selection
+and focus cursor move together. (2) Internet Shortcut (.url)
+support end to end: file picker gained a .url filter;
+`import_url` byte-copies managed copies (originals untouched)
+with a missing-`URL=` warning through the existing per-file and
+grouped-confirm flows; folder scan collects .url alongside
+.exe/.lnk (mirrored import unchanged); launching routes .url
+through the ShellExecute fallback (browser/Steam); Properties
+for .url entries shows Name + URL only (args/workdir/browse
+disabled, no filesystem existence check) and rewrites only the
+`URL=` line byte-preservingly; icons honour `IconFile=` when
+present, else the shell's internet-shortcut icon. Managed
+filenames are now extension-parameterized (.lnk paths
+unchanged). Duplicate-name prevention applies to .url imports
+as to other shortcuts. Tests: URL import/parse/update, missing-
+URL warning, duplicate-without-orphan, scanner .url inclusion,
+launch routing (51/51 total). Built via temp
+`CARGO_TARGET_DIR`; portable `dist\` exe only, no installer
+(standing instruction). Changelog audit: Phases 1–7 and
+v1.0.1–v1.0.5 entries were already present in this file.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -643,7 +667,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.5): .\dist\TrayStart.exe
+# Release copy (v1.0.6): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

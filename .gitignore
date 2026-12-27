@@ -1,4 +1,7 @@
 # Rust build output
 /target/
 
+# Personal test-import folders dropped into the workspace
+/Games Folder/
+
 # Note: Cargo.lock is intentionally committed for reproducible builds.
