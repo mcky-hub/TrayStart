@@ -132,6 +132,33 @@ pub fn launch(path: &Path, hwnd: HWND) -> Result<()> {
     }
 }
 
+/// Open a URL with its associated handler (browser/Steam) via the
+/// shell. Used for the About dialog's GitHub link.
+pub fn open_url(url: &str, hwnd: HWND) -> Result<()> {
+    let file = wide_str(url);
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: 0,
+        hwnd,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR::null(),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: strings are NUL-terminated and outlive the call.
+    unsafe { ShellExecuteExW(&mut sei) }?;
+    if !sei.hProcess.is_invalid() {
+        // SAFETY: handle returned by ShellExecuteExW, ours to close.
+        unsafe {
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(())
+}
+
 fn create_process_launch(
     target: &Path,
     arguments: &str,

@@ -30,7 +30,8 @@ use windows::Win32::UI::Controls::{
 };
 
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
@@ -38,14 +39,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    DrawIconEx, GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
-    GetWindowLongPtrW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MENU_ITEM_STATE, MENUITEMINFOW,
-    MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
-    MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SetForegroundWindow, SetWindowLongPtrW,
-    SystemParametersInfoW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    DrawIconEx, GWLP_USERDATA, GetCursorPos, GetDlgItem, GetMenuItemCount, GetMenuItemInfoW,
+    GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MB_ICONERROR, MB_OK, MENU_ITEM_STATE,
+    MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
+    MIIM_STATE, MIIM_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, STM_SETICON,
+    SW_SHOWNOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowTextW, SystemParametersInfoW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -54,8 +57,7 @@ use crate::error::{AppError, Result};
 use crate::icons::{IconCache, wide_str};
 use crate::launch;
 use crate::launcher::{
-    ItemRecord, ROW_LOGICAL_PX, build_menu, find_record, placement_for_point,
-    placement_for_tray_rect, scale,
+    ItemRecord, build_menu, find_record, placement_for_point, placement_for_tray_rect, scale,
 };
 use crate::model::{MenuNode, build_tree};
 use crate::paths::AppPaths;
@@ -90,6 +92,8 @@ pub struct App {
     // --- Settings / hotkey state (Phase 4) ---
     pub hotkey: Option<crate::settings::Hotkey>,
     pub hotkey_desired: Option<crate::settings::Hotkey>,
+    /// Settings toggle: compact (small) launcher icons/rows.
+    pub small_launcher_icons: bool,
     pub launcher_open: bool,
     // --- Phase 6: menu font + theme caches ---
     pub menu_font: HFONT,
@@ -139,6 +143,8 @@ pub fn run() -> Result<()> {
     // database, then reconcile any interrupted file operations.
     let paths = AppPaths::resolve()?;
     paths.ensure_layout()?;
+    // Loading popup (best-effort): visible during DB/seed work below.
+    let startup_popup = show_startup_popup("Loading TrayStart\u{2026}");
     // Resolve any interrupted restore before touching the database.
     let recovered = crate::backup::recover_interrupted(&paths).unwrap_or_else(|e| {
         crate::dbglog::log(&format!("restore recovery failed (continuing): {e}"));
@@ -296,6 +302,7 @@ pub fn run() -> Result<()> {
         dialog: None,
         hotkey: None,
         hotkey_desired: None,
+        small_launcher_icons: false,
         launcher_open: false,
         menu_font: HFONT::default(),
         menu_font_owned: false,
@@ -328,7 +335,14 @@ pub fn run() -> Result<()> {
         "startup tray ready in {} ms",
         started.elapsed().as_millis()
     ));
+    startup_popup_ready(startup_popup);
     if !added.as_bool() {
+        if !startup_popup.is_invalid() {
+            // SAFETY: popup created above on this thread.
+            unsafe {
+                let _ = DestroyWindow(startup_popup);
+            }
+        }
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         let _ = unsafe { Box::from_raw(app_ptr) };
         // Fields dropped here own nothing yet except mutex/icons (empty);
@@ -345,6 +359,7 @@ pub fn run() -> Result<()> {
         let app_mut = unsafe { &mut *app_ptr };
         let desired = crate::settings::load_desired_hotkey(&app_mut.db);
         app_mut.hotkey_desired = desired;
+        app_mut.small_launcher_icons = crate::settings::load_small_launcher_icons(&app_mut.db);
         if let Some(hk) = desired {
             match app_mut.register_hotkey(hk) {
                 Ok(()) => app_mut.hotkey = Some(hk),
@@ -390,6 +405,13 @@ pub fn run() -> Result<()> {
 
     message_loop();
 
+    if !startup_popup.is_invalid() {
+        // SAFETY: popup created above on this thread (may already be
+        // timer-destroyed; DestroyWindow on a dead HWND fails soft).
+        unsafe {
+            let _ = DestroyWindow(startup_popup);
+        }
+    }
     // Clean shutdown, in ownership order: tray icon, cached GDI icons,
     // the leaked App box, the mutex handle, then COM.
     // SAFETY: app_ptr is still the live App.
@@ -426,6 +448,192 @@ pub fn run() -> Result<()> {
         unsafe { CoUninitialize() };
     }
     Ok(())
+}
+
+// --- startup popup (loading -> ready, auto-dismiss) -----------------------
+
+const POPUP_TEXT_ID: i32 = 1;
+const POPUP_TIMER_ID: usize = 1;
+
+extern "system" fn startup_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER | WM_LBUTTONDOWN => {
+            // SAFETY: our own popup window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: matching KillTimer for the SetTimer in ready().
+            unsafe {
+                let _ = KillTimer(Some(hwnd), POPUP_TIMER_ID);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Show the borderless startup popup (bottom-right, no activation).
+/// Returns its HWND (invalid on failure; startup continues either way).
+fn show_startup_popup(text: &str) -> HWND {
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush,
+    };
+    let dpi = unsafe { GetDpiForSystem() };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let hinstance = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
+        Ok(m) => HINSTANCE(m.0),
+        Err(_) => return HWND::default(),
+    };
+    let class_icon = crate::settings::load_embedded_icon(32).unwrap_or_default();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(startup_popup_proc),
+        hInstance: hinstance,
+        hIcon: class_icon,
+        lpszClassName: w!("TrayStartStartupPopup"),
+        hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+        ..Default::default()
+    };
+    // SAFETY: wc fully initialized; re-registration failure (already
+    // registered) is harmless.
+    let _ = unsafe { RegisterClassW(&wc) };
+
+    let w = scale(330, dpi);
+    let h = scale(64, dpi);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) };
+    let work = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    };
+    let x = work.right - w - scale(12, dpi);
+    let y = work.bottom - h - scale(12, dpi);
+
+    let popup = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+            w!("TrayStartStartupPopup"),
+            w!("TrayStart"),
+            WINDOW_STYLE(WS_POPUP.0),
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            crate::dbglog::log(&format!("startup popup create failed: {e}"));
+            return HWND::default();
+        }
+    };
+
+    let icon_px = scale(32, dpi);
+    let icon_static = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | 0x0003), // SS_ICON
+            scale(10, dpi),
+            (h - icon_px) / 2,
+            icon_px,
+            icon_px,
+            Some(popup),
+            None,
+            Some(hinstance),
+            None,
+        )
+    };
+    if let Ok(icon_static) = icon_static
+        && let Some(hicon) = crate::settings::load_embedded_icon(icon_px)
+    {
+        // SAFETY: valid control + icon handle borrowed for the call.
+        unsafe {
+            let _ = SendMessageW(
+                icon_static,
+                STM_SETICON,
+                Some(WPARAM(hicon.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    let text_wide = wide_str(text);
+    let text_static = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR(text_wide.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+            scale(52, dpi),
+            0,
+            w - scale(52, dpi),
+            h,
+            Some(popup),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                POPUP_TEXT_ID as *mut core::ffi::c_void,
+            )),
+            Some(hinstance),
+            None,
+        )
+    };
+    if let Ok(text_static) = text_static {
+        // SAFETY: stock font handle is shared, never deleted by us.
+        unsafe {
+            let _ = SendMessageW(
+                text_static,
+                WM_SETFONT,
+                Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+    }
+    // SAFETY: popup is a valid created window.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(popup, SW_SHOWNOACTIVATE);
+    }
+    popup
+}
+
+/// Swap the startup popup to its ready state and arm the
+/// auto-dismiss timer (2.5s; click also dismisses).
+fn startup_popup_ready(popup: HWND) {
+    if popup.is_invalid() {
+        return;
+    }
+    let child = unsafe { GetDlgItem(Some(popup), POPUP_TEXT_ID) }.unwrap_or_default();
+    if !child.is_invalid() {
+        let wide = wide_str("TrayStart is ready");
+        // SAFETY: valid child control, NUL-terminated text.
+        unsafe {
+            let _ = SetWindowTextW(child, PCWSTR(wide.as_ptr()));
+        }
+    }
+    // SAFETY: valid popup window on this thread.
+    unsafe {
+        let _ = SetTimer(Some(popup), POPUP_TIMER_ID, 2500, None);
+    }
 }
 
 fn windows_dir() -> PathBuf {
@@ -598,6 +806,9 @@ impl App {
 
     fn show_launcher(&mut self) {
         let build_started = std::time::Instant::now();
+        // Refresh the icon-size toggle from the DB each popup (also
+        // covers values changed by a backup restore).
+        self.small_launcher_icons = crate::settings::load_small_launcher_icons(&self.db);
         self.refresh_dpi();
         self.current_records.clear();
         let mut actions: HashMap<u32, PathBuf> = HashMap::new();
@@ -611,11 +822,13 @@ impl App {
             }
         };
 
+        let icon_logical = self.launcher_icon_logical();
         let built = match build_menu(
             &tree,
             &mut self.icons,
             &self.windows_dir,
             self.dpi,
+            icon_logical,
             &mut self.current_records,
             &mut actions,
         ) {
@@ -887,13 +1100,29 @@ impl App {
         find_record(&self.current_records, data)
     }
 
+    pub(crate) fn launcher_icon_logical(&self) -> i32 {
+        if self.small_launcher_icons {
+            crate::launcher::SMALL_ICON_LOGICAL_PX
+        } else {
+            crate::launcher::ICON_LOGICAL_PX
+        }
+    }
+
+    pub(crate) fn launcher_row_logical(&self) -> i32 {
+        if self.small_launcher_icons {
+            crate::launcher::SMALL_ROW_LOGICAL_PX
+        } else {
+            crate::launcher::ROW_LOGICAL_PX
+        }
+    }
+
     fn on_measure(&mut self, mis: *mut MEASUREITEMSTRUCT) {
         if mis.is_null() {
             return;
         }
         // SAFETY: the system hands us a valid MEASUREITEMSTRUCT for the call.
         let mis = unsafe { &mut *mis };
-        let row_h = scale(ROW_LOGICAL_PX, self.dpi) as u32;
+        let row_h = scale(self.launcher_row_logical(), self.dpi) as u32;
         mis.itemHeight = row_h;
         let font = self.ensure_menu_font();
         let record = self.record_for(mis.itemData);
@@ -909,7 +1138,7 @@ impl App {
             Some(r) => self.measure_text_width(font, &r.text),
             None => scale(220, self.dpi),
         };
-        let icon_px = scale(crate::launcher::ICON_LOGICAL_PX, self.dpi);
+        let icon_px = scale(self.launcher_icon_logical(), self.dpi);
         let mut width =
             scale(10, self.dpi) + icon_px + scale(8, self.dpi) + text_w + scale(12, self.dpi);
         if record.is_some_and(|r| r.is_category) {
@@ -999,7 +1228,7 @@ impl App {
             SetBkMode(dis.hDC, TRANSPARENT);
             SetTextColor(dis.hDC, COLORREF(GetSysColor(fg)));
 
-            let icon_px = scale(crate::launcher::ICON_LOGICAL_PX, self.dpi);
+            let icon_px = scale(self.launcher_icon_logical(), self.dpi);
             let ix = dis.rcItem.left + scale(10, self.dpi);
             let iy = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - icon_px) / 2;
             if !record.icon.is_invalid() {

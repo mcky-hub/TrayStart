@@ -30,6 +30,19 @@ use crate::shortcuts;
 pub const SETTING_STARTUP_ENABLED: &str = "startup_enabled";
 pub const SETTING_HOTKEY_ENABLED: &str = "hotkey_enabled";
 pub const SETTING_HOTKEY: &str = "hotkey";
+pub const SETTING_SMALL_ICONS: &str = "small_launcher_icons";
+
+/// Control ID of the GitHub link in the About dialog.
+pub(crate) const ABOUT_LINK_ID: u32 = 40;
+
+/// Launcher icon-size toggle (default off = normal 32px icons).
+pub fn load_small_launcher_icons(db: &Database) -> bool {
+    db.get_setting(SETTING_SMALL_ICONS)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+}
 
 pub const HOTKEY_ID: i32 = 1;
 
@@ -357,11 +370,12 @@ impl App {
     }
 
     pub(crate) fn apply_settings_from_dialog(&mut self) -> std::result::Result<(), String> {
-        let (startup_on, hotkey_on, captured) = {
+        let (startup_on, hotkey_on, small_icons_on, captured) = {
             let state = self.dialog.as_ref().ok_or("settings dialog missing")?;
             (
                 checkbox_checked(state.settings_startup_check),
                 checkbox_checked(state.settings_hotkey_check),
+                checkbox_checked(state.settings_small_check),
                 state.settings_target,
             )
         };
@@ -412,13 +426,17 @@ impl App {
                 &desired.map(encode_hotkey).unwrap_or_default(),
             )
             .map_err(|e| e.to_string())?;
+        self.db
+            .set_setting(SETTING_SMALL_ICONS, if small_icons_on { "1" } else { "0" })
+            .map_err(|e| e.to_string())?;
+        self.small_launcher_icons = small_icons_on;
         self.hotkey_desired = desired;
         Ok(())
     }
 
     pub fn open_settings(&mut self) {
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("TrayStart Settings", 460, 364, DialogKind::Settings);
+        let dlg = self.create_dialog("TrayStart Settings", 460, 396, DialogKind::Settings);
         if !valid_hwnd(dlg) {
             return;
         }
@@ -530,8 +548,25 @@ impl App {
             },
         );
 
+        // Launcher icon size (v1.0.8): default off = normal icons.
+        let small_check_y = capture_y + row_h + gap;
+        let small_check = create_child_typed(
+            dlg,
+            windows::core::w!("BUTTON"),
+            "Use small icons in the launcher menu",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | 0x0003, // BS_AUTOCHECKBOX
+            36,
+            RECT {
+                left: m,
+                top: small_check_y,
+                right: m + width,
+                bottom: small_check_y + row_h,
+            },
+        );
+        set_checked(small_check, self.small_launcher_icons);
+
         // Backup & Restore section (Phase 5).
-        let section_y = capture_y + row_h + scale(16, dpi);
+        let section_y = small_check_y + row_h + scale(16, dpi);
         self.dialog_label(
             dlg,
             "Backup & Restore:",
@@ -597,6 +632,7 @@ impl App {
             startup_check,
             hotkey_check,
             capture_edit,
+            small_check,
             backup_create,
             backup_restore,
         ];
@@ -627,6 +663,7 @@ impl App {
         if let Some(state) = &mut self.dialog {
             state.settings_startup_check = startup_check;
             state.settings_hotkey_check = hotkey_check;
+            state.settings_small_check = small_check;
             state.settings_capture = capture_edit;
             state.settings_status = backup_status;
             state.settings_target = initial_target;
@@ -650,7 +687,7 @@ impl App {
 
     pub fn open_about(&mut self) {
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("About TrayStart", 400, 208, DialogKind::About);
+        let dlg = self.create_dialog("About TrayStart", 400, 232, DialogKind::About);
         if !valid_hwnd(dlg) {
             return;
         }
@@ -694,9 +731,23 @@ impl App {
                 crate::editor::send(icon_static, STM_SETICON, hicon.0 as usize, 0);
             }
         }
-        let by = m + scale(144, dpi);
+        // GitHub link (SysLink) below the text block, above OK.
+        let link = create_child_typed(
+            dlg,
+            windows::core::w!("SysLink"),
+            "<a href=\"https://github.com/mcky-hub\">github.com/mcky-hub</a>",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+            ABOUT_LINK_ID,
+            RECT {
+                left: m,
+                top: m + scale(136, dpi),
+                right: m + scale(300, dpi),
+                bottom: m + scale(156, dpi),
+            },
+        );
+        let by = m + scale(168, dpi);
         let row_h = scale(24, dpi);
-        let mut focus = Vec::new();
+        let mut focus = vec![link];
         self.dialog_button(
             dlg,
             "OK",

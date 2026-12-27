@@ -22,11 +22,11 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, HTREEITEM, ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, ILC_COLOR32, ILC_MASK,
-    INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy, InitCommonControlsEx, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_PARAM, LVIF_STATE, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTIONMARK,
-    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    HIMAGELIST, HTREEITEM, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, ILC_COLOR32,
+    ILC_MASK, INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy, InitCommonControlsEx,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_PARAM, LVIF_STATE, LVIF_TEXT,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVM_GETSELECTIONMARK, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
     LVM_SETSELECTIONMARK, LVNI_FOCUSED, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR, NMLISTVIEW,
     NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST, TVI_ROOT, TVIF_IMAGE,
@@ -246,6 +246,7 @@ pub struct DialogState {
     // Settings dialog (Phase 4)
     pub settings_startup_check: HWND,
     pub settings_hotkey_check: HWND,
+    pub settings_small_check: HWND,
     pub settings_capture: HWND,
     pub settings_target: Option<crate::settings::Hotkey>,
     pub settings_status: HWND,
@@ -278,6 +279,7 @@ impl DialogState {
             original_target: String::new(),
             settings_startup_check: HWND::default(),
             settings_hotkey_check: HWND::default(),
+            settings_small_check: HWND::default(),
             settings_capture: HWND::default(),
             settings_target: None,
             settings_status: HWND::default(),
@@ -2496,9 +2498,20 @@ impl App {
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> Option<LRESULT> {
         match msg {
+            WM_NOTIFY => {
+                // About dialog GitHub SysLink click (LN_CLICKED):
+                // SysLink only sends this one notification, and we
+                // match on the control ID from NMHDR.
+                // SAFETY: WM_NOTIFY lparam points at an NMHDR.
+                let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+                if hdr.idFrom == crate::settings::ABOUT_LINK_ID as usize {
+                    let _ = crate::launch::open_url("https://github.com/mcky-hub", hwnd);
+                }
+                Some(LRESULT(0))
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 // Match the (white) dialog client background instead of
                 // DefWindowProc's gray button-face brush, which showed
@@ -2943,7 +2956,7 @@ pub(crate) fn apply_dark_titlebar(hwnd: HWND) {
 
 fn init_common_controls() {
     let icex = INITCOMMONCONTROLSEX {
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_LINK_CLASS,
         ..Default::default()
     };
     // SAFETY: struct is fully initialized for the call.

@@ -36,6 +36,9 @@ pub fn scale(logical: i32, dpi: u32) -> i32 {
 
 pub const ICON_LOGICAL_PX: i32 = 32;
 pub const ROW_LOGICAL_PX: i32 = 44;
+/// Compact mode (Settings toggle): smaller icons and denser rows.
+pub const SMALL_ICON_LOGICAL_PX: i32 = 20;
+pub const SMALL_ROW_LOGICAL_PX: i32 = 28;
 
 /// Where/how to ask `TrackPopupMenuEx` to show a popup.
 // `flags` is the raw TPM_* bitmask consumed by TrackPopupMenuEx.
@@ -146,12 +149,13 @@ pub fn build_menu(
     icons: &mut IconCache,
     windows_dir: &Path,
     dpi: u32,
+    icon_logical: i32,
     records: &mut Vec<Box<ItemRecord>>,
     actions: &mut HashMap<u32, PathBuf>,
 ) -> Result<BuiltMenu> {
     let root = unsafe { CreatePopupMenu() }?;
     let mut menus: Vec<HMENU> = vec![root];
-    let icon_px = scale(ICON_LOGICAL_PX, dpi);
+    let icon_px = scale(icon_logical, dpi);
     let folder_icon = icons.folder_icon(windows_dir, icon_px).unwrap_or_default();
     let mut next_id: u32 = 1000;
     let result = build_into(

@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,611,200 bytes
-  (2.49 MB, static CRT, v1.0.7), SHA-256
-  `0B3EFD8B95E239F412422BA0BDC2975C2014643B2D63270550339716B948C95C`.
+- `cargo build --release` — pass; final exe 2,618,368 bytes
+  (2.50 MB, static CRT, v1.0.8), SHA-256
+  `E4EA67A00EE85177FF021DE7F7856FEDEA9B4DD7D121AA384B26DC11B9082B82`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -654,6 +654,21 @@ run via the missing-target unit test; now dialog-free).
 51/51 tests. Built via temp `CARGO_TARGET_DIR`; portable
 `dist\` exe only, no installer (standing instruction).
 
+v1.0.8 (2026-12-27, user-requested): (1) About dialog gained a
+GitHub SysLink (github.com/mcky-hub) below the text block —
+dialog taller, no clash with text/icon (PrintWindow-verified;
+click opens the URL via ShellExecute). (2) Settings gained
+"Use small icons in the launcher menu" (persisted
+`small_launcher_icons`, default off): launcher icons 32->20px
+logical and rows 44->28px logical, refreshed from the DB on
+every popup so backup restores are honoured. (3) Custom native
+startup popup: borderless topmost tool window shown during
+startup ("Loading TrayStart…"), swapped to "TrayStart is
+ready" once the tray icon is registered, auto-dismisses after
+2.5s or on click, never steals focus (PrintWindow + window
+enumeration verified). No installer (standing instruction);
+user guide intentionally not refreshed this round.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -693,7 +708,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.7): .\dist\TrayStart.exe
+# Release copy (v1.0.8): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
