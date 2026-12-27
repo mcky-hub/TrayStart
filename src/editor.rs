@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
@@ -38,8 +39,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_F2, VK_F6, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
-    RemoveWindowSubclass, SUBCLASSPROC, SetWindowSubclass,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW, DefSubclassProc, DragAcceptFiles, DragFinish,
+    DragQueryFileW, DragQueryPoint, HDROP, RemoveWindowSubclass, SHBrowseForFolderW,
+    SHGetPathFromIDListW, SUBCLASSPROC, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DestroyIcon, DestroyWindow,
@@ -87,6 +89,7 @@ pub const ED_MOVE_TO: u32 = 9106;
 pub const ED_UP: u32 = 9107;
 pub const ED_DOWN: u32 = 9108;
 pub const ED_OPEN: u32 = 9109;
+pub const ED_ADD_FOLDER: u32 = 9110;
 
 const IDC_TREE: u32 = 100;
 const IDC_LIST: u32 = 101;
@@ -1028,6 +1031,10 @@ impl App {
                     self.process_imports(files, dest);
                 }
             }
+            ED_ADD_FOLDER => {
+                let dest = self.tree_selected_category().or(self.editor_selected);
+                self.add_folder_import(dest);
+            }
             ED_EDIT => self.edit_active(),
             ED_DELETE => self.delete_active(),
             ED_MOVE_TO => self.move_active(),
@@ -1274,6 +1281,87 @@ impl App {
         } else if skipped > 0 {
             show_info(self.editor_hwnd, "TrayStart", &summary);
         }
+    }
+
+    /// "Add Folder…": pick a folder, recursively collect its .exe/.lnk
+    /// files, confirm once, then import them flat into `dest` through
+    /// the normal import pipeline. Warned .lnk files get one grouped
+    /// confirmation instead of a prompt per file.
+    fn add_folder_import(&mut self, dest: Option<i64>) {
+        let Some(root) = pick_folder(self.editor_hwnd) else {
+            return;
+        };
+        let (mut files, scan_errors) = scan_folder(&root);
+        if files.is_empty() {
+            show_info(
+                self.editor_hwnd,
+                "TrayStart",
+                &format!("No .exe or .lnk files found in \"{}\".", root.display()),
+            );
+            return;
+        }
+        let unreadable = if scan_errors > 0 {
+            format!(" ({scan_errors} unreadable item(s) will be skipped)")
+        } else {
+            String::new()
+        };
+        if !confirm(
+            self.editor_hwnd,
+            &format!(
+                "Found {} shortcut file(s) in \"{}\"{}. Import them all{}?",
+                files.len(),
+                root.display(),
+                unreadable,
+                if dest.is_some() {
+                    " into this category"
+                } else {
+                    " at the root"
+                }
+            ),
+        ) {
+            return;
+        }
+        let warned: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| {
+                f.extension()
+                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                    && shortcuts::warning_for(&shortcuts::assess_lnk(f)).is_some()
+            })
+            .cloned()
+            .collect();
+        if !warned.is_empty() {
+            let names: Vec<String> = warned
+                .iter()
+                .take(6)
+                .map(|f| {
+                    f.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let more = if warned.len() > 6 {
+                format!(" … (+{})", warned.len() - 6)
+            } else {
+                String::new()
+            };
+            if !confirm(
+                self.editor_hwnd,
+                &format!(
+                    "{} shortcut(s) have relative or unresolved targets and may not work everywhere:\n{}\n\nImport them anyway?",
+                    warned.len(),
+                    names.join(", ") + &more
+                ),
+            ) {
+                files.retain(|f| !warned.contains(f));
+                if files.is_empty() {
+                    show_info(self.editor_hwnd, "TrayStart", "Nothing imported.");
+                    return;
+                }
+            }
+        }
+        self.process_imports(files, dest);
     }
 
     // --- modal dialogs -----------------------------------------------------------
@@ -2431,10 +2519,12 @@ impl App {
     }
 
     fn show_tree_context_menu(&mut self, point: POINT) {
-        let items: Vec<(u32, &str, bool)> = if self.tree_selected_category().is_some() {
+        let dest = self.tree_selected_category();
+        let items: Vec<(u32, &str, bool)> = if dest.is_some() {
             vec![
                 (ED_ADD_SUBCATEGORY, "Add Subcategory…", true),
                 (ED_ADD_FILES, "Add Shortcuts…", true),
+                (ED_ADD_FOLDER, "Add Folder…", true),
                 (ED_EDIT, "Rename…", true),
                 (ED_MOVE_TO, "Move To…", true),
                 (ED_UP, "Move Up", true),
@@ -2445,10 +2535,13 @@ impl App {
             vec![
                 (ED_ADD_CATEGORY, "Add Category…", true),
                 (ED_ADD_FILES, "Add Shortcuts…", true),
+                (ED_ADD_FOLDER, "Add Folder…", true),
             ]
         };
         let cmd = self.show_context_menu(point, &items);
-        if cmd != 0 {
+        if cmd == ED_ADD_FOLDER {
+            self.add_folder_import(dest);
+        } else if cmd != 0 {
             self.do_editor_command(cmd);
         }
     }
@@ -2460,6 +2553,7 @@ impl App {
         let items: Vec<(u32, &str, bool)> = match row.kind {
             NodeKind::Category => vec![
                 (ED_OPEN, "Open", true),
+                (ED_ADD_FOLDER, "Add Folder…", true),
                 (ED_EDIT, "Rename…", true),
                 (ED_MOVE_TO, "Move To…", true),
                 (ED_UP, "Move Up", true),
@@ -2475,7 +2569,9 @@ impl App {
             ],
         };
         let cmd = self.show_context_menu(point, &items);
-        if cmd != 0 {
+        if cmd == ED_ADD_FOLDER {
+            self.add_folder_import(Some(row.id));
+        } else if cmd != 0 {
             self.do_editor_command(cmd);
         }
     }
@@ -2709,6 +2805,93 @@ fn flatten_categories(
 
 /// Pick files via the native open dialog. With `multi`, the buffer holds
 /// dir + names; otherwise one full path.
+/// Browse-for-folder dialog. Returns None on cancel (or for paths
+/// longer than MAX_PATH, which SHGetPathFromIDListW cannot return).
+fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    const BIF_USENEWUI: u32 = 0x0050; // not generated by windows 0.101
+    let title = wide_str("Select a folder containing shortcuts to add");
+    let bi = BROWSEINFOW {
+        hwndOwner: owner,
+        lpszTitle: PCWSTR(title.as_ptr()),
+        // BIF_RETURNONLYFSDIRS | BIF_USENEWUI (modern look + edit box)
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_USENEWUI,
+        ..Default::default()
+    };
+    // SAFETY: bi is fully initialized; pidl is owned by us on return.
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: pidl is valid until freed below; buf is a valid out-buffer.
+    let ok = unsafe { SHGetPathFromIDListW(pidl, &mut buf) }.as_bool();
+    // SAFETY: pidl came from SHBrowseForFolderW (CoTaskMem-allocated).
+    unsafe {
+        CoTaskMemFree(Some(pidl as *const std::ffi::c_void));
+    }
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..end]);
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// Recursively collect .exe/.lnk files under `root` (case-insensitive),
+/// in deterministic depth-first order (entries sorted by name).
+/// Symlinked directories are skipped so junctions cannot loop the
+/// walk; unreadable entries are counted, not fatal.
+/// Returns (files, unreadable_count).
+fn scan_folder(root: &Path) -> (Vec<PathBuf>, usize) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut usize) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                *errors += 1;
+                return;
+            }
+        };
+        let mut items: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => items.push(e.path()),
+                Err(_) => *errors += 1,
+            }
+        }
+        items.sort_by_key(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        for path in items {
+            let is_link = path
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if path.is_dir() {
+                if !is_link {
+                    walk(&path, out, errors);
+                }
+                continue;
+            }
+            let supported = path
+                .extension()
+                .map(|e| {
+                    let e = e.to_string_lossy();
+                    e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk")
+                })
+                .unwrap_or(false);
+            if supported && path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut errors = 0usize;
+    walk(root, &mut files, &mut errors);
+    (files, errors)
+}
+
 fn pick_files(owner: HWND, multi: bool) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; 32768];
     let filter_text: Vec<u16> = "Executable (*.exe)\0*.exe\0Shortcut (*.lnk)\0*.lnk\0All supported (*.exe;*.lnk)\0*.exe;*.lnk\0\0"
@@ -2898,5 +3081,40 @@ mod tests {
         // Buttons stay inside the client width at minimum window size.
         let small = compute_layout(800, 400, 96);
         assert!(small.buttons.last().unwrap().right <= 800);
+    }
+
+    #[test]
+    fn scan_folder_recurses_case_insensitively_and_sorts() {
+        let base = std::env::temp_dir().join(format!("traystart-scan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("Games");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        for rel in [
+            "Steam.lnk",
+            "itch.LNK",
+            "readme.txt",
+            "Games/game.EXE",
+            "Games/tool.exe",
+            "Games/notes.md",
+        ] {
+            std::fs::write(base.join(rel), b"x").unwrap();
+        }
+        let (files, errors) = scan_folder(&base);
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| {
+                f.strip_prefix(&base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(errors, 0);
+        assert_eq!(
+            names,
+            vec!["Games/game.EXE", "Games/tool.exe", "itch.LNK", "Steam.lnk"]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

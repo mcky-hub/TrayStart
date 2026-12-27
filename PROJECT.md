@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,541,568 bytes
-  (2.42 MB, static CRT, v1.0.3), SHA-256
-  `B9E89A31CAD3A413D98AE4A098C57E0AF86CF41B74274BBF3ADE26242D2DE57B`.
+- `cargo build --release` — pass; final exe 2,583,040 bytes
+  (2.46 MB, static CRT, v1.0.4), SHA-256
+  `5A1254DE0AED4C31603079E9BDF69304F160963476A6194A78468F535B194D27`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -572,6 +572,25 @@ Per user request the build used `CARGO_TARGET_DIR` under `%TEMP%`
 `dist\TrayStart.exe` was kept. Gates: fmt/clippy clean, 47/47
 tests, `cargo audit` clean (34 crates).
 
+v1.0.4 (2026-12-27, user-requested): (1) Editor gained
+**Add Folder…** on category context menus (tree and right-pane
+folder rows, incl. root): browse-for-folder picker, recursive
+.exe/.lnk scan (sorted, symlinked dirs skipped), count
+confirmation, one grouped confirmation for warned .lnk files,
+then flat import through the existing pipeline (nothing is
+executed during import). (2) Duplicate names prevented at the
+DB layer: categories unique per parent scope and shortcuts
+unique per category scope, case-insensitive/trimmed, enforced
+in insert/rename for both — no schema change or unique index
+(existing duplicates in user DBs are untouched; the user
+removes them manually). Scanner and duplicate-scope unit tests
+added (49/49). Built with temp `CARGO_TARGET_DIR`; portable
+exe only in `dist\` — no installer will be produced for any
+future release (standing user instruction). The folder-picker
+flow itself wants one manual pass (right-click a category →
+Add Folder…). The PDF guide predates Add Folder and needs a
+small Editor-section refresh if regenerated.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -603,7 +622,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.3): .\dist\TrayStart.exe
+# Release copy (v1.0.4): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

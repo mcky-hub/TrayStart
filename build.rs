@@ -43,7 +43,7 @@ fn embed_resources() {
         "application icon missing: {icon_path:?}"
     );
 
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.3".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.4".into());
     let mut nums: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
     while nums.len() < 3 {
         nums.push(0);

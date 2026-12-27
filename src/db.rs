@@ -279,12 +279,67 @@ impl Database {
         Ok(cat_max.max(short_max) + 1)
     }
 
+    /// Name comparison for duplicate checks: trimmed, case-insensitive.
+    fn name_key(name: &str) -> String {
+        name.trim().to_lowercase()
+    }
+
+    fn category_name_taken(
+        &self,
+        parent_id: Option<i64>,
+        name: &str,
+        exclude_id: Option<i64>,
+    ) -> Result<bool> {
+        let key = Self::name_key(name);
+        let mut stmt = self
+            .conn_ref()
+            .prepare_cached("SELECT id, name FROM categories WHERE parent_id IS ?1")?;
+        let rows = stmt.query_map(params![parent_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, existing) = row?;
+            if Some(id) != exclude_id && Self::name_key(&existing) == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn shortcut_name_taken(
+        &self,
+        category_id: Option<i64>,
+        name: &str,
+        exclude_id: Option<i64>,
+    ) -> Result<bool> {
+        let key = Self::name_key(name);
+        let mut stmt = self
+            .conn_ref()
+            .prepare_cached("SELECT id, display_name FROM shortcuts WHERE category_id IS ?1")?;
+        let rows = stmt.query_map(params![category_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, existing) = row?;
+            if Some(id) != exclude_id && Self::name_key(&existing) == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn insert_category(
         &self,
         name: &str,
         parent_id: Option<i64>,
         sort_order: i64,
     ) -> Result<i64> {
+        if self.category_name_taken(parent_id, name, None)? {
+            return Err(AppError::Message(format!(
+                "A category named \"{}\" already exists here.",
+                name.trim()
+            )));
+        }
         self.conn_ref().execute(
             "INSERT INTO categories(name, parent_id, sort_order) VALUES(?1, ?2, ?3)",
             params![name, parent_id, sort_order],
@@ -299,6 +354,12 @@ impl Database {
         lnk_filename: &str,
         sort_order: i64,
     ) -> Result<i64> {
+        if self.shortcut_name_taken(category_id, display_name, None)? {
+            return Err(AppError::Message(format!(
+                "A shortcut named \"{}\" already exists here.",
+                display_name.trim()
+            )));
+        }
         self.conn_ref().execute(
             "INSERT INTO shortcuts(category_id, display_name, lnk_filename, sort_order) \
              VALUES(?1, ?2, ?3, ?4)",
@@ -354,6 +415,15 @@ impl Database {
     }
 
     pub fn update_category_name(&self, id: i64, name: &str) -> Result<()> {
+        let Some(existing) = self.get_category(id)? else {
+            return Err(AppError::Message(format!("category {id} not found")));
+        };
+        if self.category_name_taken(existing.parent_id, name, Some(id))? {
+            return Err(AppError::Message(format!(
+                "A category named \"{}\" already exists here.",
+                name.trim()
+            )));
+        }
         let changed = self.conn_ref().execute(
             "UPDATE categories SET name = ?1 WHERE id = ?2",
             params![name, id],
@@ -365,6 +435,15 @@ impl Database {
     }
 
     pub fn update_shortcut_display(&self, id: i64, display_name: &str) -> Result<()> {
+        let Some(existing) = self.get_shortcut(id)? else {
+            return Err(AppError::Message(format!("shortcut {id} not found")));
+        };
+        if self.shortcut_name_taken(existing.category_id, display_name, Some(id))? {
+            return Err(AppError::Message(format!(
+                "A shortcut named \"{}\" already exists here.",
+                display_name.trim()
+            )));
+        }
         let changed = self.conn_ref().execute(
             "UPDATE shortcuts SET display_name = ?1 WHERE id = ?2",
             params![display_name, id],
@@ -647,6 +726,42 @@ mod tests {
         // Duplicate lnk filename must be rejected by UNIQUE.
         assert!(db.insert_shortcut(None, "Dup", "a.lnk", 9).is_err());
         assert_eq!(db.next_order_in_scope(None).unwrap(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_names_rejected_within_scope() {
+        let (dir, file) = temp_db("dupnames");
+        let mut db = Database::open(&file).unwrap();
+        db.migrate().unwrap();
+        let games = db.insert_category("Games", None, 0).unwrap();
+        // Same parent, case-insensitive + whitespace: rejected.
+        assert!(db.insert_category("games", None, 1).is_err());
+        assert!(db.insert_category("  GAMES ", None, 1).is_err());
+        // Same name under a different parent: allowed.
+        let tools = db.insert_category("Tools", None, 1).unwrap();
+        db.insert_category("Games", Some(tools), 0).unwrap();
+        // Rename into a sibling duplicate: rejected; rename to self: ok.
+        assert!(db.update_category_name(tools, "games").is_err());
+        db.update_category_name(games, "Games").unwrap();
+        db.update_category_name(tools, "Tooling").unwrap();
+
+        // Shortcuts: same category duplicate rejected, other category ok.
+        db.insert_shortcut(Some(games), "Steam", "steam-a.lnk", 0)
+            .unwrap();
+        assert!(
+            db.insert_shortcut(Some(games), "STEAM", "steam-b.lnk", 1)
+                .is_err()
+        );
+        db.insert_shortcut(None, "Steam", "steam-c.lnk", 0).unwrap();
+        let steam_id = db
+            .insert_shortcut(Some(tools), "Steam", "steam-d.lnk", 0)
+            .unwrap();
+        assert!(db.update_shortcut_display(steam_id, "steam").is_ok());
+        // Rename at root (Steam exists there) onto... use a second root app.
+        let other = db.insert_shortcut(None, "Other", "other.lnk", 1).unwrap();
+        assert!(db.update_shortcut_display(other, "steam").is_err());
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
