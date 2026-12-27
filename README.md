@@ -31,12 +31,13 @@ tray icon, pick your app. Done.
 - **Privacy:** no telemetry, no analytics, no network connections. The only
   outbound action in the app is clicking the GitHub link in About.
 
-## Download & run
+## Download & Run
 
-1. Grab `TrayStart.exe` from [`dist/`](dist/) in this repo (or from a
-   [GitHub Release](../../releases)).
-2. Run it. That's the install. It sits in your system tray; left-click for
-   the launcher, right-click for the Editor / Settings / About / Exit.
+[Download the latest version of TrayStart](https://github.com/mcky-hub/TrayStart/releases/latest)
+
+1. Download `TrayStart.exe`.
+2. Optionally verify its SHA-256 checksum.
+3. Run the executable. No installation required.
 
 Windows 11, 64-bit. No administrator rights, no VC++ redistributable (static
 CRT — inbox system DLLs only).
