@@ -679,6 +679,14 @@ Explorer-restart recovery, repeated open/close resource growth.
   slightly above 100 % DPI.
 - Popup placement anchors to the tray icon rect with cursor
   fallback (Phase 6).
+- `.url` shortcut icons come from `IconFile=` when present, else
+  the shell's generic internet-shortcut icon (v1.0.6).
+- Add Folder import follows linked sub-folders once per canonical
+  path (cycle-guarded) and prunes folders with no matching files
+  (v1.0.5).
+- User guide: `TrayStart-User-Guide.pdf` (source:
+  `TrayStart-User-Guide.html`, self-contained with embedded
+  screenshots).
 
 ## Build & run
 
