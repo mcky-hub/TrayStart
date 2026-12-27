@@ -7,10 +7,6 @@ with cascading category menus — written in Rust against raw Win32/COM, no
 frameworks, no web views, no installer. Run the single portable exe, click the
 tray icon, pick your app. Done.
 
-(App was inspired from Michael Uno's Quick Pop Menu @ https://en.michaeluno.jp/quick-pop-menu/)
-
-![Shortcut Editor](docs/images/editor.png)
-
 ## Features
 
 - **Cascading tray launcher** — nested categories, single-click launch,
@@ -83,6 +79,14 @@ cargo build --release
 The release binary statically links the CRT (`.cargo/config.toml`), so the
 resulting exe runs anywhere with no redistributable. `PROJECT.md` is the
 full design/decision log behind the app.
+
+## Acknowledgements
+
+TrayStart was inspired by [Quick Pop Menu](https://en.michaeluno.jp/quick-pop-menu/), a lightweight Windows application launcher created by Michael Uno.
+Having used and appreciated Quick Pop Menu, I wanted to create a modern, lightweight alternative for Windows 11, with an emphasis on reliable single-click launching, native performance and ease of use.
+My sincere thanks to Michael Uno for creating the original application that inspired this project.
+TrayStart is an independently developed, open-source project and is not affiliated with or endorsed by Michael Uno.
+![Shortcut Editor](docs/images/editor.png)
 
 ## License
 
