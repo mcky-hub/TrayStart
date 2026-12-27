@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::icons::{wide_path, wide_str};
 use crate::shortcuts;
 
@@ -92,6 +92,15 @@ fn make_plan(path: &Path) -> Plan {
 }
 
 pub fn launch(path: &Path, hwnd: HWND) -> Result<()> {
+    // Managed shortcut file itself missing: fail with our own error
+    // instead of letting ShellExecuteExW pop Windows' generic
+    // "cannot find" dialog (also keeps tests dialog-free).
+    if !path.is_file() {
+        return Err(AppError::Message(format!(
+            "Shortcut file not found: {}",
+            path.display()
+        )));
+    }
     match make_plan(path) {
         Plan::CreateProcess {
             target,

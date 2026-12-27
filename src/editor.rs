@@ -25,12 +25,13 @@ use windows::Win32::UI::Controls::{
     HIMAGELIST, HTREEITEM, ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, ILC_COLOR32, ILC_MASK,
     INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy, InitCommonControlsEx, LVCF_TEXT,
     LVCF_WIDTH, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_PARAM, LVIF_STATE, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETSELECTIONMARK, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
-    LVM_SETITEMW, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR, NMLISTVIEW, NMTREEVIEWW, TVE_EXPAND,
-    TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM,
-    TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND,
-    TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
+    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTIONMARK,
+    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
+    LVM_SETSELECTIONMARK, LVNI_FOCUSED, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR, NMLISTVIEW,
+    NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST, TVI_ROOT, TVIF_IMAGE,
+    TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW,
+    TVM_EXPAND, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
     TVN_ITEMEXPANDED, TVN_SELCHANGED, TVSIL_NORMAL,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -867,20 +868,35 @@ impl App {
                                     }
                                 });
                             if managed.is_file() {
-                                let a = shortcuts::assess_lnk(&managed);
-                                let tgt = a
-                                    .resolved
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let st = if a.resolved.is_none() {
-                                    "Unresolved target"
-                                } else if !a.target_exists {
-                                    "Missing target"
+                                let is_url = managed
+                                    .extension()
+                                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("url"))
+                                    .unwrap_or(false);
+                                if is_url {
+                                    let tgt =
+                                        shortcuts::get_url_target(&managed).unwrap_or_default();
+                                    (
+                                        s.display_name.clone(),
+                                        tgt,
+                                        "Internet Shortcut".to_string(),
+                                        icon_idx,
+                                    )
                                 } else {
-                                    "OK"
-                                };
-                                (s.display_name.clone(), tgt, st.to_string(), icon_idx)
+                                    let a = shortcuts::assess_lnk(&managed);
+                                    let tgt = a
+                                        .resolved
+                                        .as_ref()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let st = if a.resolved.is_none() {
+                                        "Unresolved target"
+                                    } else if !a.target_exists {
+                                        "Missing target"
+                                    } else {
+                                        "OK"
+                                    };
+                                    (s.display_name.clone(), tgt, st.to_string(), icon_idx)
+                                }
                             } else {
                                 (
                                     s.display_name.clone(),
@@ -2604,9 +2620,16 @@ impl App {
                     &mut hit as *mut LVHITTESTINFO as isize,
                 );
                 if index >= 0 {
-                    // Select AND focus the clicked item: setting only
-                    // LVIS_SELECTED left the focus rectangle on the
-                    // first row while actions targeted the clicked row.
+                    // Move focus, selection mark, selection and the
+                    // focus rectangle to the clicked item — as a
+                    // left-click would. Setting LVIS_FOCUSED without
+                    // first giving the list keyboard focus does not
+                    // stick (right-click alone does not focus the
+                    // control), which left the focus rectangle on
+                    // the first row while actions correctly targeted
+                    // the clicked row.
+                    let _ = unsafe { SetFocus(Some(self.editor_list)) };
+                    let _ = send(self.editor_list, LVM_SETSELECTIONMARK, 0, index);
                     let item = LVITEMW {
                         mask: LVIF_STATE,
                         state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0003), /* LVIS_FOCUSED | LVIS_SELECTED */
@@ -2617,9 +2640,20 @@ impl App {
                     let _ = send(
                         self.editor_list,
                         LVM_SETITEMSTATE,
-                        0,
+                        index as usize,
                         &item as *const LVITEMW as isize,
                     );
+                    let _ = send(self.editor_list, LVM_ENSUREVISIBLE, index as usize, 0);
+                    // Diagnostic: prove selection + focus landed on
+                    // the clicked row (user-verifiable with DEBUG=1).
+                    let state_after =
+                        send(self.editor_list, LVM_GETITEMSTATE, index as usize, 0x0003);
+                    let mark = send(self.editor_list, LVM_GETSELECTIONMARK, 0, 0);
+                    let focused =
+                        send(self.editor_list, LVM_GETNEXTITEM, LVNI_FOCUSED as usize, -1);
+                    crate::dbglog::log(&format!(
+                        "list NM_RCLICK index={index} state_after=0x{state_after:x} selectionmark={mark} focused_item={focused}"
+                    ));
                 }
                 self.show_list_context_menu(pt);
             }

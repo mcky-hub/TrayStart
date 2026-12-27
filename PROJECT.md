@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,610,176 bytes
-  (2.49 MB, static CRT, v1.0.6), SHA-256
-  `2B5B633F23BCC0AFF59B1EE01B8EEF0BE7C3A8C94F7DECD5DFA7A3438BDCA4C4`.
+- `cargo build --release` — pass; final exe 2,611,200 bytes
+  (2.49 MB, static CRT, v1.0.7), SHA-256
+  `0B3EFD8B95E239F412422BA0BDC2975C2014643B2D63270550339716B948C95C`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -636,6 +636,24 @@ launch routing (51/51 total). Built via temp
 (standing instruction). Changelog audit: Phases 1–7 and
 v1.0.1–v1.0.5 entries were already present in this file.
 
+v1.0.7 (2026-12-27, user-reported): (1) List-view focus cursor
+still sat on the first row after right-click (v1.0.6's
+LVIS_FOCUSED-only fix did not stick without keyboard focus).
+The `NM_RCLICK` handler now gives the list focus first, then
+sets selection mark + `LVIS_SELECTED|LVIS_FOCUSED` (with the
+correct item index in wParam) and ensures visibility, logging
+resulting state/selectionmark/focused indices under DEBUG for
+verification. (2) Editor rows for .url shortcuts now show the
+parsed URL in Target and Status "Internet Shortcut" instead of
+blank / "Unresolved target" (live-verified with a steam://
+fixture). (3) `launch()` pre-checks that the managed shortcut
+file exists and returns TrayStart's own error otherwise —
+previously a missing file reached ShellExecuteExW, which pops
+Windows' generic "cannot find" dialog (visible twice per test
+run via the missing-target unit test; now dialog-free).
+51/51 tests. Built via temp `CARGO_TARGET_DIR`; portable
+`dist\` exe only, no installer (standing instruction).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -667,7 +685,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.6): .\dist\TrayStart.exe
+# Release copy (v1.0.7): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
