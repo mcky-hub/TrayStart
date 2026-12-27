@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,583,040 bytes
-  (2.46 MB, static CRT, v1.0.4), SHA-256
-  `5A1254DE0AED4C31603079E9BDF69304F160963476A6194A78468F535B194D27`.
+- `cargo build --release` — pass; final exe 2,597,888 bytes
+  (2.48 MB, static CRT, v1.0.5), SHA-256
+  `748077A3686C19A97B6B0F15D10FE1B36F2C73472086733619A97A8D4B901525`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -591,6 +591,27 @@ flow itself wants one manual pass (right-click a category →
 Add Folder…). The PDF guide predates Add Folder and needs a
 small Editor-section refresh if regenerated.
 
+v1.0.5 (2026-12-27, user-reported): (1) List-view context menus
+appeared at the screen's top-left: the `NM_RCLICK` handler passed
+`lv.ptAction` (list-client coordinates) to `TrackPopupMenuEx`
+(screen coordinates). It now uses the cursor's screen position,
+mirroring the tree handler; `ptAction` is used only via a
+screen→client conversion for hit-testing. (2) Add Folder now
+**mirrors** the scanned tree instead of importing flat: a
+recursive scan builds a folder tree (only .exe/.lnk collected,
+everything else ignored; linked dirs followed once per canonical
+path; empty/junk-only folders pruned), one grouped confirmation
+with totals, one grouped .lnk-warning confirmation, then
+sub-folders become subcategories (created or reused by name)
+with their files imported through the shared pipeline and a
+single aggregated summary. Scanner tree tests added (49/49).
+Built via temp `CARGO_TARGET_DIR`; portable `dist\` exe only,
+no installer (standing instruction). The browse-dialog flow and
+right-click menu position want one manual pass with a real
+mouse — synthetic input in the harness does not reliably reach
+the list-view. The PDF guide's Add Folder text is stale
+(flat-import wording) until regenerated.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -622,7 +643,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.4): .\dist\TrayStart.exe
+# Release copy (v1.0.5): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

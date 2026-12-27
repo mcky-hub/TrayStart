@@ -1229,11 +1229,19 @@ impl App {
         self.refresh_editor(Some("Save failed — showing saved state".into()));
     }
 
-    fn process_imports(&mut self, files: Vec<PathBuf>, dest: Option<i64>) {
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        let mut errors: Vec<String> = Vec::new();
-        for file in &files {
+    /// Import files into `dest`, accumulating into `totals` (no
+    /// refresh/summary UI — callers own that). With
+    /// `confirm_warnings`, each warned .lnk gets its own prompt
+    /// (the manual Add Shortcuts path); folder import pre-groups
+    /// that decision and passes false.
+    fn import_file_list(
+        &mut self,
+        files: &[PathBuf],
+        dest: Option<i64>,
+        confirm_warnings: bool,
+        totals: &mut ImportTotals,
+    ) {
+        for file in files {
             let label = file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1244,55 +1252,109 @@ impl App {
                 .unwrap_or_default();
             if ext == "exe" {
                 match shortcuts::import_exe(&self.db, &self.paths, file, dest, None) {
-                    Ok(_) => imported += 1,
-                    Err(e) => errors.push(format!("{label}: {e}")),
+                    Ok(_) => totals.imported += 1,
+                    Err(e) => totals.errors.push(format!("{label}: {e}")),
                 }
             } else if ext == "lnk" {
                 let assessment = shortcuts::assess_lnk(file);
-                if let Some(warning) = shortcuts::warning_for(&assessment)
+                if confirm_warnings
+                    && let Some(warning) = shortcuts::warning_for(&assessment)
                     && !confirm(
                         self.editor_hwnd,
                         &format!("{warning}\n\nCopy this shortcut unchanged anyway?"),
                     )
                 {
-                    skipped += 1;
+                    totals.skipped += 1;
                     continue;
                 }
                 match shortcuts::import_lnk(&self.db, &self.paths, file, dest, None) {
-                    Ok(_) => imported += 1,
-                    Err(e) => errors.push(format!("{label}: {e}")),
+                    Ok(_) => totals.imported += 1,
+                    Err(e) => totals.errors.push(format!("{label}: {e}")),
                 }
             } else {
-                errors.push(format!(
+                totals.errors.push(format!(
                     "{label}: unsupported file type (only .exe and .lnk)"
                 ));
             }
         }
+    }
+
+    fn process_imports(&mut self, files: Vec<PathBuf>, dest: Option<i64>) {
+        let mut totals = ImportTotals::default();
+        self.import_file_list(&files, dest, true, &mut totals);
         let summary = format!(
-            "Imported {imported}, skipped {skipped}, failed {}.",
-            errors.len()
+            "Imported {}, skipped {}, failed {}.",
+            totals.imported,
+            totals.skipped,
+            totals.errors.len()
         );
         self.refresh_editor(Some(format!("{summary} All changes saved")));
-        if !errors.is_empty() {
+        if !totals.errors.is_empty() {
             show_error(
                 self.editor_hwnd,
-                &format!("{summary}\n\n{}", errors.join("\n")),
+                &format!("{summary}\n\n{}", totals.errors.join("\n")),
             );
-        } else if skipped > 0 {
+        } else if totals.skipped > 0 {
             show_info(self.editor_hwnd, "TrayStart", &summary);
         }
     }
 
-    /// "Add Folder…": pick a folder, recursively collect its .exe/.lnk
-    /// files, confirm once, then import them flat into `dest` through
-    /// the normal import pipeline. Warned .lnk files get one grouped
-    /// confirmation instead of a prompt per file.
+    /// Existing subcategory with this name under `parent`
+    /// (trimmed, case-insensitive), else create it.
+    fn create_or_reuse_category(
+        &mut self,
+        name: &str,
+        parent: Option<i64>,
+    ) -> std::result::Result<i64, String> {
+        let key = name.trim().to_lowercase();
+        let categories = self.db.load_categories().map_err(|e| e.to_string())?;
+        if let Some(existing) = categories
+            .iter()
+            .find(|c| c.parent_id == parent && c.name.trim().to_lowercase() == key)
+        {
+            return Ok(existing.id);
+        }
+        let order = self
+            .db
+            .next_order_in_scope(parent)
+            .map_err(|e| e.to_string())?;
+        self.db
+            .insert_category(name, parent, order)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Import a scanned folder tree at `dest`: the node's own files
+    /// go into `dest`; each sub-folder becomes a subcategory under
+    /// it (reused when a same-name subcategory already exists).
+    fn import_scanned_tree(
+        &mut self,
+        node: &ScannedFolder,
+        dest: Option<i64>,
+        totals: &mut ImportTotals,
+    ) {
+        self.import_file_list(&node.files, dest, false, totals);
+        for child in &node.children {
+            match self.create_or_reuse_category(&child.name, dest) {
+                Ok(cid) => self.import_scanned_tree(child, Some(cid), totals),
+                Err(e) => {
+                    totals.skipped += child.file_count();
+                    totals.errors.push(format!("{}: {e}", child.name));
+                }
+            }
+        }
+    }
+
+    /// "Add Folder…": pick a folder, scan its tree for .exe/.lnk
+    /// files, confirm once (with totals), then import mirroring the
+    /// structure: sub-folders become subcategories. Warned .lnk
+    /// files get one grouped confirmation instead of per-file ones.
     fn add_folder_import(&mut self, dest: Option<i64>) {
         let Some(root) = pick_folder(self.editor_hwnd) else {
             return;
         };
-        let (mut files, scan_errors) = scan_folder(&root);
-        if files.is_empty() {
+        let mut scan = scan_folder_tree(&root);
+        let total_files = scan.root.file_count();
+        if total_files == 0 {
             show_info(
                 self.editor_hwnd,
                 "TrayStart",
@@ -1300,28 +1362,39 @@ impl App {
             );
             return;
         }
-        let unreadable = if scan_errors > 0 {
-            format!(" ({scan_errors} unreadable item(s) will be skipped)")
-        } else {
-            String::new()
-        };
+        let mut notes = String::new();
+        if scan.unreadable > 0 {
+            notes.push_str(&format!(
+                " ({} unreadable item(s) will be skipped)",
+                scan.unreadable
+            ));
+        }
+        if scan.skipped_links > 0 {
+            notes.push_str(&format!(
+                " ({} linked folder(s) skipped)",
+                scan.skipped_links
+            ));
+        }
         if !confirm(
             self.editor_hwnd,
             &format!(
-                "Found {} shortcut file(s) in \"{}\"{}. Import them all{}?",
-                files.len(),
+                "Found {} shortcut file(s) in {} sub-folder(s) in \"{}\"{}.\n\nImport them{}?",
+                total_files,
+                scan.root.folder_count(),
                 root.display(),
-                unreadable,
+                notes,
                 if dest.is_some() {
-                    " into this category"
+                    " into this category (sub-folders become subcategories)"
                 } else {
-                    " at the root"
+                    " at the root (sub-folders become categories)"
                 }
             ),
         ) {
             return;
         }
-        let warned: Vec<PathBuf> = files
+        let mut all_files: Vec<PathBuf> = Vec::new();
+        scan.root.collect_files(&mut all_files);
+        let warned: Vec<PathBuf> = all_files
             .iter()
             .filter(|f| {
                 f.extension()
@@ -1331,6 +1404,7 @@ impl App {
             })
             .cloned()
             .collect();
+        let mut totals = ImportTotals::default();
         if !warned.is_empty() {
             let names: Vec<String> = warned
                 .iter()
@@ -1354,14 +1428,38 @@ impl App {
                     names.join(", ") + &more
                 ),
             ) {
-                files.retain(|f| !warned.contains(f));
-                if files.is_empty() {
+                let warned_set: std::collections::HashSet<PathBuf> =
+                    warned.iter().cloned().collect();
+                scan.root.retain_files(&|f| !warned_set.contains(f));
+                totals.skipped += warned.len();
+                if scan.root.file_count() == 0 {
                     show_info(self.editor_hwnd, "TrayStart", "Nothing imported.");
                     return;
                 }
             }
         }
-        self.process_imports(files, dest);
+        self.import_scanned_tree(&scan.root, dest, &mut totals);
+        let summary = format!(
+            "Imported {}, skipped {}, failed {}.",
+            totals.imported,
+            totals.skipped,
+            totals.errors.len()
+        );
+        self.refresh_editor(Some(format!("{summary} All changes saved")));
+        if !totals.errors.is_empty() {
+            let shown: Vec<String> = totals.errors.iter().take(10).cloned().collect();
+            let more = if totals.errors.len() > 10 {
+                format!("\n… (+{} more)", totals.errors.len() - 10)
+            } else {
+                String::new()
+            };
+            show_error(
+                self.editor_hwnd,
+                &format!("{summary}\n\n{}{more}", shown.join("\n")),
+            );
+        } else if totals.skipped > 0 {
+            show_info(self.editor_hwnd, "TrayStart", &summary);
+        }
     }
 
     // --- modal dialogs -----------------------------------------------------------
@@ -2436,8 +2534,14 @@ impl App {
                 }
             } else if nmhdr.code == NM_RCLICK {
                 // SAFETY: list NM_RCLICK carries NMLISTVIEW.
-                let lv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                let mut client = lv.ptAction;
+                // Menu position must be SCREEN coordinates: ptAction
+                // is in list-client coordinates, and passing it to
+                // TrackPopupMenuEx put the menu at the screen's
+                // top-left. cursor_point() is authoritative (as in
+                // the tree handler above); ptAction is client-space.
+                let _lv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                let pt = cursor_point();
+                let mut client = pt;
                 let _ = unsafe { ScreenToClient(self.editor_list, &mut client) };
                 let mut hit = LVHITTESTINFO {
                     pt: client,
@@ -2464,7 +2568,7 @@ impl App {
                         &item as *const LVITEMW as isize,
                     );
                 }
-                self.show_list_context_menu(lv.ptAction);
+                self.show_list_context_menu(pt);
             }
         }
     }
@@ -2837,25 +2941,100 @@ fn pick_folder(owner: HWND) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
-/// Recursively collect .exe/.lnk files under `root` (case-insensitive),
-/// in deterministic depth-first order (entries sorted by name).
-/// Symlinked directories are skipped so junctions cannot loop the
-/// walk; unreadable entries are counted, not fatal.
-/// Returns (files, unreadable_count).
-fn scan_folder(root: &Path) -> (Vec<PathBuf>, usize) {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut usize) {
+#[derive(Debug, Default)]
+struct ImportTotals {
+    imported: usize,
+    skipped: usize,
+    errors: Vec<String>,
+}
+
+/// One scanned folder: its directly contained .exe/.lnk files and
+/// its non-empty sub-folders (mirrors the on-disk tree).
+#[derive(Debug, Clone)]
+struct ScannedFolder {
+    name: String,
+    files: Vec<PathBuf>,
+    children: Vec<ScannedFolder>,
+}
+
+impl ScannedFolder {
+    fn file_count(&self) -> usize {
+        self.files.len()
+            + self
+                .children
+                .iter()
+                .map(ScannedFolder::file_count)
+                .sum::<usize>()
+    }
+    fn folder_count(&self) -> usize {
+        self.children.len()
+            + self
+                .children
+                .iter()
+                .map(ScannedFolder::folder_count)
+                .sum::<usize>()
+    }
+    fn collect_files(&self, out: &mut Vec<PathBuf>) {
+        out.extend(self.files.iter().cloned());
+        for child in &self.children {
+            child.collect_files(out);
+        }
+    }
+    fn retain_files(&mut self, keep: &dyn Fn(&PathBuf) -> bool) {
+        self.files.retain(keep);
+        for child in &mut self.children {
+            child.retain_files(keep);
+        }
+        self.children.retain(|c| c.file_count() > 0);
+    }
+}
+
+struct FolderScan {
+    root: ScannedFolder,
+    unreadable: usize,
+    skipped_links: usize,
+}
+
+/// Recursively scan `root` for .exe/.lnk files (case-insensitive;
+/// every other file is ignored), mirroring the folder structure.
+/// Entries are visited in name-sorted order. Linked directories
+/// are followed but each canonical directory is visited once, so
+/// junctions/symlinks cannot loop the walk (revisits are counted
+/// as skipped). Sub-folders with no matching files anywhere below
+/// them are pruned. Unreadable entries are counted, not fatal.
+fn scan_folder_tree(root: &Path) -> FolderScan {
+    fn walk(
+        dir: &Path,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        unreadable: &mut usize,
+        skipped_links: &mut usize,
+    ) -> ScannedFolder {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut node = ScannedFolder {
+            name,
+            files: Vec::new(),
+            children: Vec::new(),
+        };
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !visited.insert(canonical) {
+            *skipped_links += 1;
+            return node;
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(_) => {
-                *errors += 1;
-                return;
+                *unreadable += 1;
+                return node;
             }
         };
         let mut items: Vec<PathBuf> = Vec::new();
         for entry in entries {
             match entry {
                 Ok(e) => items.push(e.path()),
-                Err(_) => *errors += 1,
+                Err(_) => *unreadable += 1,
             }
         }
         items.sort_by_key(|p| {
@@ -2864,13 +3043,10 @@ fn scan_folder(root: &Path) -> (Vec<PathBuf>, usize) {
                 .unwrap_or_default()
         });
         for path in items {
-            let is_link = path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
             if path.is_dir() {
-                if !is_link {
-                    walk(&path, out, errors);
+                let child = walk(&path, visited, unreadable, skipped_links);
+                if child.file_count() > 0 {
+                    node.children.push(child);
                 }
                 continue;
             }
@@ -2882,14 +3058,20 @@ fn scan_folder(root: &Path) -> (Vec<PathBuf>, usize) {
                 })
                 .unwrap_or(false);
             if supported && path.is_file() {
-                out.push(path);
+                node.files.push(path);
             }
         }
+        node
     }
-    let mut files = Vec::new();
-    let mut errors = 0usize;
-    walk(root, &mut files, &mut errors);
-    (files, errors)
+    let mut visited = std::collections::HashSet::new();
+    let mut unreadable = 0usize;
+    let mut skipped_links = 0usize;
+    let root_node = walk(root, &mut visited, &mut unreadable, &mut skipped_links);
+    FolderScan {
+        root: root_node,
+        unreadable,
+        skipped_links,
+    }
 }
 
 fn pick_files(owner: HWND, multi: bool) -> Vec<PathBuf> {
@@ -3084,12 +3266,12 @@ mod tests {
     }
 
     #[test]
-    fn scan_folder_recurses_case_insensitively_and_sorts() {
+    fn scan_folder_tree_mirrors_filters_and_prunes() {
         let base = std::env::temp_dir().join(format!("traystart-scan-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let sub = base.join("Games");
-        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(base.join("Games/Deep")).unwrap();
         std::fs::create_dir_all(base.join("empty")).unwrap();
+        std::fs::create_dir_all(base.join("junk-only")).unwrap();
         for rel in [
             "Steam.lnk",
             "itch.LNK",
@@ -3097,24 +3279,35 @@ mod tests {
             "Games/game.EXE",
             "Games/tool.exe",
             "Games/notes.md",
+            "Games/Deep/deep.lnk",
+            "junk-only/data.bin",
         ] {
             std::fs::write(base.join(rel), b"x").unwrap();
         }
-        let (files, errors) = scan_folder(&base);
-        let names: Vec<String> = files
+        let scan = scan_folder_tree(&base);
+        assert_eq!(scan.unreadable, 0);
+        assert_eq!(scan.skipped_links, 0);
+        let direct: Vec<String> = scan
+            .root
+            .files
             .iter()
-            .map(|f| {
-                f.strip_prefix(&base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(errors, 0);
-        assert_eq!(
-            names,
-            vec!["Games/game.EXE", "Games/tool.exe", "itch.LNK", "Steam.lnk"]
-        );
+        assert_eq!(direct, vec!["itch.LNK", "Steam.lnk"]);
+        assert_eq!(scan.root.children.len(), 1);
+        let games = &scan.root.children[0];
+        assert_eq!(games.name, "Games");
+        let games_files: Vec<String> = games
+            .files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(games_files, vec!["game.EXE", "tool.exe"]);
+        assert_eq!(games.children.len(), 1);
+        assert_eq!(games.children[0].name, "Deep");
+        assert_eq!(games.children[0].files.len(), 1);
+        assert_eq!(scan.root.file_count(), 5);
+        assert_eq!(scan.root.folder_count(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
