@@ -731,7 +731,30 @@ impl App {
                 crate::editor::send(icon_static, STM_SETICON, hicon.0 as usize, 0);
             }
         }
+        let by = m + scale(168, dpi);
+        let row_h = scale(24, dpi);
+        // NOTE: the GitHub link is created AFTER the OK button and
+        // placed last in tab order, with OK holding initial focus.
+        // When it was first-created/first-in-focus-order, SysLink
+        // held keyboard focus on open and could activate on
+        // focus/Enter before the user chose anything (v1.0.8 bug).
+        let mut focus = Vec::new();
+        self.dialog_button(
+            dlg,
+            "OK",
+            1,
+            RECT {
+                left: m,
+                top: by,
+                right: m + scale(80, dpi),
+                bottom: by + row_h,
+            },
+            &mut focus,
+        );
         // GitHub link (SysLink) below the text block, above OK.
+        // Created after OK so OK holds initial focus; the link is
+        // last in tab order. (The handler matches NM_CLICK exactly
+        // — see editor.rs — so focus notifications can't fire it.)
         let link = create_child_typed(
             dlg,
             windows::core::w!("SysLink"),
@@ -745,21 +768,9 @@ impl App {
                 bottom: m + scale(156, dpi),
             },
         );
-        let by = m + scale(168, dpi);
-        let row_h = scale(24, dpi);
-        let mut focus = vec![link];
-        self.dialog_button(
-            dlg,
-            "OK",
-            1,
-            RECT {
-                left: m,
-                top: by,
-                right: m + scale(80, dpi),
-                bottom: by + row_h,
-            },
-            &mut focus,
-        );
+        if valid_hwnd(link) {
+            focus.push(link);
+        }
         if let Some(state) = &mut self.dialog {
             state.focus_order = focus;
         }
@@ -768,6 +779,12 @@ impl App {
                 dlg,
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
             );
+            // Initial focus explicitly on OK (focus_order[0]).
+            if let Some(state) = &self.dialog
+                && let Some(first) = state.focus_order.first()
+            {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(*first));
+            }
         }
         self.modal_loop(dlg);
         self.dialog.take();

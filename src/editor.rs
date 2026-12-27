@@ -2502,12 +2502,18 @@ impl App {
     ) -> Option<LRESULT> {
         match msg {
             WM_NOTIFY => {
-                // About dialog GitHub SysLink click (LN_CLICKED):
-                // SysLink only sends this one notification, and we
-                // match on the control ID from NMHDR.
+                // About dialog GitHub SysLink click. Per commctrl.h,
+                // SysLink clicks arrive as NM_CLICK (NM_FIRST-2)
+                // with an NMLINK in lParam — NOT any LN_* code.
+                // Matching only the control ID (v1.0.8 bug) also
+                // caught NM_RETURN (-4) focus notifications, which
+                // launched the browser when the dialog merely
+                // activated. Require the exact NM_CLICK code.
                 // SAFETY: WM_NOTIFY lparam points at an NMHDR.
                 let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-                if hdr.idFrom == crate::settings::ABOUT_LINK_ID as usize {
+                const NM_CLICK: u32 = 0xFFFF_FFFE; // NM_FIRST(0) - 2
+                if hdr.idFrom == crate::settings::ABOUT_LINK_ID as usize && hdr.code == NM_CLICK {
+                    crate::dbglog::log("about link clicked (NM_CLICK)");
                     let _ = crate::launch::open_url("https://github.com/mcky-hub", hwnd);
                 }
                 Some(LRESULT(0))
@@ -2954,7 +2960,7 @@ pub(crate) fn apply_dark_titlebar(hwnd: HWND) {
     };
 }
 
-fn init_common_controls() {
+pub(crate) fn init_common_controls() {
     let icex = INITCOMMONCONTROLSEX {
         dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_LINK_CLASS,
         ..Default::default()

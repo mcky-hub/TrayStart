@@ -136,6 +136,11 @@ pub fn run() -> Result<()> {
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let com_initialized = hr.is_ok();
 
+    // Common-controls classes (list/tree views, SysLink) must be
+    // registered before any dialog creates them — About can be the
+    // first window shown (tray menu) without the Editor ever opening.
+    crate::editor::init_common_controls();
+
     let windows_dir = windows_dir();
 
     // Persistent storage: resolve layout, open + validate the database

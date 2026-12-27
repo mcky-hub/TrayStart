@@ -432,8 +432,8 @@ production-readiness audit and release:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
 - `cargo build --release` — pass; final exe 2,618,368 bytes
-  (2.50 MB, static CRT, v1.0.8), SHA-256
-  `E4EA67A00EE85177FF021DE7F7856FEDEA9B4DD7D121AA384B26DC11B9082B82`.
+  (2.50 MB, static CRT, v1.0.9), SHA-256
+  `7567498F7CADA90345245A4C7E471B06C85C9E7BD0D8B2F8F6E23EBCEDD40177`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -669,6 +669,24 @@ ready" once the tray icon is registered, auto-dismisses after
 enumeration verified). No installer (standing instruction);
 user guide intentionally not refreshed this round.
 
+v1.0.9 (2026-12-27, user-reported): (1) About GitHub link no
+longer launches on dialog open. Root cause, verified against
+the SDK header: SysLink clicks arrive as NM_CLICK, but the
+v1.0.8 handler matched only the control ID, so NM_RETURN (-4)
+focus notifications opened the URL. The handler now requires
+the exact NM_CLICK code; the link is created after OK (which
+holds initial focus) and common-controls init now runs at
+startup so SysLink registers even if About is opened before
+the Editor. Verified: zero activations on open (debug log),
+link renders and clicks through. (2) User guide regenerated
+for v1.0.9 (Add Folder mirroring, .url rows, duplicate rules,
+small-icons toggle, startup popup, GitHub link); guide HTML
+source restored to the repo. (3) GitHub open-source prep:
+MIT LICENSE, README with screenshots, v1.0.9 tag; no remote
+push performed by the agent (user publishes). 51/51 tests.
+Built via temp `CARGO_TARGET_DIR`; portable `dist\` exe only,
+no installer (standing instruction).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -708,7 +726,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.8): .\dist\TrayStart.exe
+# Release copy (v1.0.9): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
