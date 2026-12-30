@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,618,368 bytes
-  (2.50 MB, static CRT, v1.0.9), SHA-256
-  `7567498F7CADA90345245A4C7E471B06C85C9E7BD0D8B2F8F6E23EBCEDD40177`.
+- `cargo build --release` — pass; final exe 2,619,392 bytes
+  (2.50 MB, static CRT, v1.0.10), SHA-256
+  `14342FDBE4074A849E5600F8FED5F1D2B377C0A2AE39DBC3CD44334739298661`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -687,6 +687,23 @@ push performed by the agent (user publishes). 51/51 tests.
 Built via temp `CARGO_TARGET_DIR`; portable `dist\` exe only,
 no installer (standing instruction).
 
+v1.0.10 (2026-12-27, user-approved Phase A visual refresh):
+dialogs and editor panes now use the system message font
+(lfMessageFont, cached per DPI; launcher popup intentionally
+unchanged and still on the menu font), tree/list use the
+documented Explorer visual theme (SetWindowTheme) plus list
+double-buffering, editor layout margins/gaps widened (min
+window width 800->820 logical to suit), dialog margins
+10->12px. No custom button drawing (Phase B, pending user
+visual acceptance), no undocumented APIs, no logic/schema/
+popup changes. Verified with before/after screenshots in
+dark and light app themes (theme restored intact), no
+clipping at 125% DPI; other scales rely on the existing
+scale() machinery + user spot-check. 51/51 tests. Built via
+temp `CARGO_TARGET_DIR`; portable `dist\` exe only, no
+installer (standing instruction). Guide PDF not refreshed
+this round (visual-only change; text remains accurate).
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -726,7 +743,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.9): .\dist\TrayStart.exe
+# Release copy (v1.0.10): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

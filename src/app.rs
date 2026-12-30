@@ -99,6 +99,11 @@ pub struct App {
     pub menu_font: HFONT,
     pub menu_font_owned: bool,
     pub menu_font_dpi: u32,
+    /// Dialog/editor font (lfMessageFont), cached per DPI (Phase A
+    /// visual refresh). The launcher popup keeps using menu_font.
+    pub dialog_font: HFONT,
+    pub dialog_font_owned: bool,
+    pub dialog_font_dpi: u32,
     pub menu_theme: HTHEME,
     pub(crate) icons: IconCache,
     pub(crate) windows_dir: PathBuf,
@@ -312,6 +317,9 @@ pub fn run() -> Result<()> {
         menu_font: HFONT::default(),
         menu_font_owned: false,
         menu_font_dpi: 0,
+        dialog_font: HFONT::default(),
+        dialog_font_owned: false,
+        dialog_font_dpi: 0,
         menu_theme: HTHEME(0),
         icons,
         windows_dir,
@@ -435,6 +443,10 @@ pub fn run() -> Result<()> {
     if app_owned.menu_font_owned && !app_owned.menu_font.is_invalid() {
         // SAFETY: handle created by ensure_menu_font.
         let _ = unsafe { DeleteObject(app_owned.menu_font.into()) };
+    }
+    if app_owned.dialog_font_owned && !app_owned.dialog_font.is_invalid() {
+        // SAFETY: handle created by ensure_dialog_font.
+        let _ = unsafe { DeleteObject(app_owned.dialog_font.into()) };
     }
     if app_owned.menu_theme.0 != 0 {
         // SAFETY: handle opened by ensure_menu_theme.
@@ -792,6 +804,49 @@ impl App {
         self.menu_font_owned = false;
         self.menu_font_dpi = self.dpi;
         self.menu_font
+    }
+
+    /// Dialog/editor font: the system message font (lfMessageFont),
+    /// cached per DPI like the menu font. Used for editor panes,
+    /// toolbar/status controls, and all modal dialog children.
+    /// The launcher popup keeps using ensure_menu_font.
+    pub(crate) fn ensure_dialog_font(&mut self) -> HFONT {
+        if !self.dialog_font.is_invalid() && self.dialog_font_dpi == self.dpi {
+            return self.dialog_font;
+        }
+        if self.dialog_font_owned && !self.dialog_font.is_invalid() {
+            // SAFETY: handle created by CreateFontIndirectW below.
+            let _ = unsafe { DeleteObject(self.dialog_font.into()) };
+            self.dialog_font = HFONT::default();
+            self.dialog_font_owned = false;
+        }
+        let mut ncm = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: ncm is a valid, correctly-sized out-buffer.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+                Some(&mut ncm as *mut NONCLIENTMETRICSW as *mut std::ffi::c_void),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if ok.is_ok() {
+            // SAFETY: LOGFONTW from the system metrics call.
+            let hf = unsafe { CreateFontIndirectW(&ncm.lfMessageFont) };
+            if !hf.is_invalid() {
+                self.dialog_font = hf;
+                self.dialog_font_owned = true;
+                self.dialog_font_dpi = self.dpi;
+                return hf;
+            }
+        }
+        self.dialog_font = HFONT(unsafe { GetStockObject(SYSTEM_FONT) }.0);
+        self.dialog_font_owned = false;
+        self.dialog_font_dpi = self.dpi;
+        self.dialog_font
     }
 
     pub(crate) fn ensure_menu_theme(&mut self) -> HTHEME {

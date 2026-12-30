@@ -7,6 +7,8 @@ with cascading category menus — written in Rust against raw Win32/COM, no
 frameworks, no web views, no installer. Run the single portable exe, click the
 tray icon, pick your app. Done.
 
+(App was inspired from Michael Uno's Quick Pop Menu @ https://en.michaeluno.jp/quick-pop-menu/)
+
 ![Shortcut Editor](docs/images/editor.png)
 
 ## Features

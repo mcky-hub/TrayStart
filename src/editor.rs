@@ -29,10 +29,10 @@ use windows::Win32::UI::Controls::{
     LVM_GETSELECTIONMARK, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
     LVM_SETSELECTIONMARK, LVNI_FOCUSED, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR, NMLISTVIEW,
-    NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST, TVI_ROOT, TVIF_IMAGE,
-    TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW,
-    TVM_EXPAND, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
-    TVN_ITEMEXPANDED, TVN_SELCHANGED, TVSIL_NORMAL,
+    NMTREEVIEWW, SetWindowTheme, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST,
+    TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW,
+    TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW,
+    TVM_SELECTITEM, TVM_SETIMAGELIST, TVN_ITEMEXPANDED, TVN_SELCHANGED, TVSIL_NORMAL,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -46,18 +46,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GW_OWNER, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetParent, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON,
-    HMENU, HWND_TOP, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
-    LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED,
-    MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MINMAXINFO, MSG,
-    PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_THICKFRAME, WS_VISIBLE,
+    DispatchMessageW, EnumChildWindows, GW_OWNER, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetParent, GetWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HICON, HMENU, HWND_TOP, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING,
+    LB_GETCOUNT, LB_GETCURSEL, LB_SETCURSEL, LoadCursorW, MENU_ITEM_STATE, MENUITEMINFOW,
+    MFS_DISABLED, MFS_GRAYED, MFT_STRING, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MINMAXINFO, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_SETFOCUS,
+    WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -170,8 +170,9 @@ pub fn centered_position(owner: RECT, work: RECT, w: i32, h: i32) -> (i32, i32) 
 }
 
 pub fn compute_layout(width: i32, height: i32, dpi: u32) -> EditorLayout {
-    let m = scale(8, dpi);
+    let m = scale(10, dpi);
     let gap = scale(6, dpi);
+    let pane_gap = scale(10, dpi);
     let btn_h = scale(26, dpi);
     let mut buttons = Vec::new();
     let mut x = m;
@@ -185,10 +186,10 @@ pub fn compute_layout(width: i32, height: i32, dpi: u32) -> EditorLayout {
         });
         x += bw + gap;
     }
-    let content_top = m + btn_h + gap;
+    let content_top = m + btn_h + pane_gap;
     let status_h = scale(22, dpi);
-    let content_bottom = (height - m - status_h - gap).max(content_top);
-    let avail_w = (width - 2 * m - gap).max(0);
+    let content_bottom = (height - m - status_h - pane_gap).max(content_top);
+    let avail_w = (width - 2 * m - pane_gap).max(0);
     let tree_w = ((avail_w * 3) / 10).max(scale(180, dpi));
     EditorLayout {
         tree: RECT {
@@ -198,7 +199,7 @@ pub fn compute_layout(width: i32, height: i32, dpi: u32) -> EditorLayout {
             bottom: content_bottom,
         },
         list: RECT {
-            left: m + tree_w + gap,
+            left: m + tree_w + pane_gap,
             top: content_top,
             right: width - m,
             bottom: content_bottom,
@@ -352,6 +353,29 @@ pub(crate) fn activate_window(hwnd: HWND, what: &str, focus: Option<HWND>) {
     if let Some(t) = target {
         // SAFETY: t is a live window of this process/thread.
         let _ = unsafe { SetFocus(Some(t)) };
+    }
+}
+
+extern "system" fn enum_set_font(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    // SAFETY: lparam carries a valid HFONT value (owned by App).
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(lparam.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+    windows::core::BOOL(1)
+}
+
+/// Apply `font` (HFONT value as usize) to every child of `parent`.
+fn apply_font_to_children(parent: HWND, font: usize) {
+    if valid(parent) {
+        // SAFETY: parent is a live window owned by this process.
+        unsafe {
+            let _ = EnumChildWindows(Some(parent), Some(enum_set_font), LPARAM(font as isize));
+        }
     }
 }
 
@@ -524,13 +548,17 @@ impl App {
             IDC_LIST,
             zero,
         );
-        // Full-row selection on the list.
+        // Full-row selection + double buffering on the list.
         let _ = send(
             self.editor_list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
-            0x0002, // LVS_EX_FULLROWSELECT
-            0x0002,
+            0x0002 | 0x0001_0000, // LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER
+            0x0002 | 0x0001_0000,
         );
+        // Explorer visual theme for tree/list (documented
+        // SetWindowTheme; follows light/dark + high contrast).
+        let _ = unsafe { SetWindowTheme(self.editor_tree, w!("Explorer"), PCWSTR::null()) };
+        let _ = unsafe { SetWindowTheme(self.editor_list, w!("Explorer"), PCWSTR::null()) };
         insert_list_columns(self.editor_list);
 
         let labels = [
@@ -592,10 +620,10 @@ impl App {
             }
         }
 
-        // Match the system menu font in the panes.
-        let menu_font = self.ensure_menu_font();
-        let _ = send(self.editor_tree, WM_SETFONT, menu_font.0 as usize, 1);
-        let _ = send(self.editor_list, WM_SETFONT, menu_font.0 as usize, 1);
+        // Dialog/message font for all editor controls (the launcher
+        // popup keeps the menu font).
+        let dialog_font = self.ensure_dialog_font();
+        apply_font_to_children(hwnd, dialog_font.0 as usize);
 
         apply_dark_titlebar(hwnd);
         self.apply_editor_layout();
@@ -1640,7 +1668,7 @@ impl App {
         if !valid(dlg) {
             return None;
         }
-        let m = scale(10, dpi);
+        let m = scale(12, dpi);
         let row_h = scale(24, dpi);
         let edit_w = scale(400, dpi);
         self.dialog_label(
@@ -1749,7 +1777,7 @@ impl App {
         if !valid(dlg) {
             return;
         }
-        let m = scale(10, dpi);
+        let m = scale(12, dpi);
         let row_h = scale(24, dpi);
         let gap = scale(6, dpi);
         // 150 logical px fits "Working directory:" on one line; the
@@ -1983,7 +2011,7 @@ impl App {
         if !valid(dlg) {
             return None;
         }
-        let m = scale(10, dpi);
+        let m = scale(12, dpi);
         let list_h = scale(260, dpi);
         let listbox = create_child(
             dlg,
@@ -2099,6 +2127,10 @@ impl App {
         // Come to the front ourselves (callers already ShowWindow +
         // SetFocus a child; activate_window preserves that focus).
         activate_window(dlg, "modal-open", None);
+        // Message font on every dialog control (children were
+        // created by the caller before entering the loop).
+        let dialog_font = self.ensure_dialog_font();
+        apply_font_to_children(dlg, dialog_font.0 as usize);
         let mut msg = MSG::default();
         loop {
             let alive = valid(dlg) && unsafe { IsWindow(Some(dlg)) }.as_bool();
@@ -2457,6 +2489,8 @@ impl App {
                     self.dpi = new_dpi;
                     self.icons.clear_all();
                 }
+                let dialog_font = self.ensure_dialog_font();
+                apply_font_to_children(hwnd, dialog_font.0 as usize);
                 self.apply_editor_layout();
                 Some(LRESULT(0))
             }
@@ -2468,7 +2502,7 @@ impl App {
                 let dpi = self.editor_dpi();
                 // SAFETY: lparam is a valid MINMAXINFO for the call.
                 let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize.x = scale(800, dpi);
+                info.ptMinTrackSize.x = scale(820, dpi);
                 info.ptMinTrackSize.y = scale(400, dpi);
                 Some(LRESULT(0))
             }
@@ -3363,10 +3397,10 @@ mod tests {
         let at96 = compute_layout(980, 600, 96);
         assert_eq!(at96.buttons.len(), 8);
         assert!(at96.tree.right > at96.tree.left);
-        assert_eq!(at96.list.right, 980 - 8);
-        assert_eq!(at96.status.bottom, 600 - 8);
+        assert_eq!(at96.list.right, 980 - 10);
+        assert_eq!(at96.status.bottom, 600 - 10);
         let at192 = compute_layout(1960, 1200, 192);
-        assert_eq!(at192.list.right, 1960 - 16);
+        assert_eq!(at192.list.right, 1960 - 20);
         assert!(at192.tree.right - at192.tree.left > at96.tree.right - at96.tree.left);
         // Buttons stay inside the client width at minimum window size.
         let small = compute_layout(800, 400, 96);

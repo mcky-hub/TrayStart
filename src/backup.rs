@@ -750,7 +750,7 @@ impl App {
             self.dialog = saved_state;
             return false;
         }
-        let m = crate::launcher::scale(10, dpi);
+        let m = crate::launcher::scale(12, dpi);
         let list_h = crate::launcher::scale(230, dpi);
         let listbox = crate::editor::create_child(
             dlg,
