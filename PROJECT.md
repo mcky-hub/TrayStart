@@ -704,6 +704,16 @@ temp `CARGO_TARGET_DIR`; portable `dist\` exe only, no
 installer (standing instruction). Guide PDF not refreshed
 this round (visual-only change; text remains accurate).
 
+Project freeze (2026-12-30): Phase A accepted by the user
+after manual visual/functional testing. Phase B (owner-drawn
+rounded buttons) assessed at difficulty 6/10 and **declined
+(NO-GO)** — current visuals satisfactory; stability and
+maintainability preferred over further cosmetic complexity.
+Development is complete and the implementation is frozen at
+v1.0.10. No further code changes, builds, or releases planned.
+Standing rules remain: portable `dist\` exe only, no
+installer, ever.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
