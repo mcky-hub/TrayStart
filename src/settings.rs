@@ -687,7 +687,7 @@ impl App {
 
     pub fn open_about(&mut self) {
         let dpi = self.editor_dpi();
-        let dlg = self.create_dialog("About TrayStart", 400, 232, DialogKind::About);
+        let dlg = self.create_dialog("About TrayStart", 400, 272, DialogKind::About);
         if !valid_hwnd(dlg) {
             return;
         }
@@ -706,7 +706,19 @@ impl App {
                 left: m,
                 top: m,
                 right: scale(328, dpi),
-                bottom: m + scale(128, dpi),
+                bottom: m + scale(112, dpi),
+            },
+        );
+        // Acknowledgment line under the description (same narrowed
+        // width as the text block, clear of the icon).
+        self.dialog_label(
+            dlg,
+            "Thanks to Michael Uno's Quick Pop Menu for the inspiration of this software.",
+            RECT {
+                left: m,
+                top: m + scale(118, dpi),
+                right: scale(328, dpi),
+                bottom: m + scale(156, dpi),
             },
         );
         // App icon (embedded resource 1, as in the tray) at the top
@@ -731,7 +743,7 @@ impl App {
                 crate::editor::send(icon_static, STM_SETICON, hicon.0 as usize, 0);
             }
         }
-        let by = m + scale(168, dpi);
+        let by = m + scale(196, dpi);
         let row_h = scale(24, dpi);
         // NOTE: the GitHub link is created AFTER the OK button and
         // placed last in tab order, with OK holding initial focus.
@@ -758,14 +770,14 @@ impl App {
         let link = create_child_typed(
             dlg,
             windows::core::w!("SysLink"),
-            "<a href=\"https://github.com/mcky-hub\">github.com/mcky-hub</a>",
+            "<a href=\"https://github.com/mcky-hub/TrayStart\">github.com/mcky-hub/TrayStart</a>",
             WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
             ABOUT_LINK_ID,
             RECT {
                 left: m,
-                top: m + scale(136, dpi),
+                top: m + scale(164, dpi),
                 right: m + scale(300, dpi),
-                bottom: m + scale(156, dpi),
+                bottom: m + scale(184, dpi),
             },
         );
         if valid_hwnd(link) {

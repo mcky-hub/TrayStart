@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,626,560 bytes
-  (2.50 MB, static CRT, v1.0.12), SHA-256
-  `20EE66AC3686C0A914A3A91562865AFEFDD6C34ABC05B69D2DBC42240B8F898A`.
+- `cargo build --release` — pass; final exe 2,627,584 bytes
+  (2.50 MB, static CRT, v1.0.13), SHA-256
+  `808D0F8CA95AB13217FC1838F62563D1B2B24AEEA50A6CE6829DC42C91D9B3D0`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -754,6 +754,24 @@ rather than screenshot. 51/51 tests. Built via temp
 (standing instruction). (v1.0.11 build line superseded; the
 freeze exception for the cold-boot bugfix continues.)
 
+v1.0.13 (2026-12-31, user-requested): (1) About dialog: link
+now points to github.com/mcky-hub/TrayStart and an
+acknowledgment line thanks Michael Uno's Quick Pop Menu for
+the inspiration (dialog taller, layout screenshot-verified).
+(2) Editor toolbar gained an "Add Folder..." button (same
+command as the context menus; min window width 820->928
+logical to fit). (3) Selection integrity: list selection is
+now read via LVNI_SELECTED instead of the selection mark
+(which stays stale after clicking empty space and made
+toolbar actions hit the previously-selected row), and the
+last-active pane decides the action target with no tree
+fallback when the list has no selection; after Up/Down
+reorder the moved row is re-selected in the rebuilt list.
+Guide PDF not refreshed this round (About/toolbar screenshots
+stale; text largely accurate). 53/53 tests. Built via temp
+`CARGO_TARGET_DIR`; portable `dist\` exe only, no installer
+(standing instruction). Pushed to GitHub with v1.0.13 release.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -793,7 +811,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.12): .\dist\TrayStart.exe
+# Release copy (v1.0.13): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

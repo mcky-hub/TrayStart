@@ -28,9 +28,9 @@ use windows::Win32::UI::Controls::{
     LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
     LVM_GETSELECTIONMARK, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
-    LVM_SETSELECTIONMARK, LVNI_FOCUSED, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR, NMLISTVIEW,
-    NMTREEVIEWW, SetWindowTheme, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO, TVI_LAST,
-    TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW,
+    LVM_SETSELECTIONMARK, LVNI_FOCUSED, LVNI_SELECTED, LVSIL_SMALL, NM_DBLCLK, NM_RCLICK, NMHDR,
+    NMLISTVIEW, NMTREEVIEWW, SetWindowTheme, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVHITTESTINFO,
+    TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW,
     TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW,
     TVM_SELECTITEM, TVM_SETIMAGELIST, TVN_ITEMEXPANDED, TVN_SELCHANGED, TVSIL_NORMAL,
 };
@@ -157,7 +157,7 @@ pub struct EditorLayout {
     pub buttons: Vec<RECT>,
 }
 
-const BUTTON_WIDTHS: [i32; 8] = [118, 140, 142, 62, 72, 110, 44, 54];
+const BUTTON_WIDTHS: [i32; 9] = [118, 140, 142, 118, 62, 72, 110, 44, 54];
 
 /// Center a `w`×`h` dialog over `owner`, clamped inside `work`
 /// (a monitor work area, which may have a negative origin).
@@ -565,6 +565,7 @@ impl App {
             "Add Category",
             "Add Subcategory",
             "Add Shortcut...",
+            "Add Folder...",
             "Edit",
             "Delete",
             "Move To...",
@@ -575,6 +576,7 @@ impl App {
             ED_ADD_CATEGORY,
             ED_ADD_SUBCATEGORY,
             ED_ADD_FILES,
+            ED_ADD_FOLDER,
             ED_EDIT,
             ED_DELETE,
             ED_MOVE_TO,
@@ -1015,11 +1017,53 @@ impl App {
         if !valid(self.editor_list) {
             return None;
         }
-        let mark = send(self.editor_list, LVM_GETSELECTIONMARK, 0, 0);
-        if mark < 0 {
+        // Actual selection state (LVNI_SELECTED), NOT the selection
+        // mark: the mark keeps pointing at the last-selected row
+        // even after the selection is cleared by clicking empty
+        // space, which made toolbar actions act on a stale row.
+        let idx = send(
+            self.editor_list,
+            LVM_GETNEXTITEM,
+            usize::MAX, // -1: start search from the beginning
+            LVNI_SELECTED as isize,
+        );
+        if idx < 0 {
             return None;
         }
-        self.editor_rows.get(mark as usize).copied()
+        self.editor_rows.get(idx as usize).copied()
+    }
+
+    /// Index of `(kind, id)` in `rows` (unit-tested helper for
+    /// restoring the list selection after a rebuild).
+    fn find_row_index(rows: &[EditorRow], kind: NodeKind, id: i64) -> Option<usize> {
+        rows.iter().position(|r| r.kind == kind && r.id == id)
+    }
+
+    /// Re-select a row by identity after a list rebuild (selection
+    /// mark + selected/focused state + visibility), mirroring the
+    /// right-click selection pattern. No-op when absent.
+    fn select_list_row_by_id(&self, kind: NodeKind, id: i64) {
+        if !valid(self.editor_list) {
+            return;
+        }
+        let Some(index) = Self::find_row_index(&self.editor_rows, kind, id) else {
+            return;
+        };
+        let _ = send(self.editor_list, LVM_SETSELECTIONMARK, 0, index as isize);
+        let item = LVITEMW {
+            mask: LVIF_STATE,
+            state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0003), /* LVIS_FOCUSED | LVIS_SELECTED */
+            stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0003),
+            iItem: index as i32,
+            ..Default::default()
+        };
+        let _ = send(
+            self.editor_list,
+            LVM_SETITEMSTATE,
+            index,
+            &item as *const LVITEMW as isize,
+        );
+        let _ = send(self.editor_list, LVM_ENSUREVISIBLE, index, 0);
     }
 
     fn tree_selected_category(&self) -> Option<i64> {
@@ -1033,22 +1077,32 @@ impl App {
         }
     }
 
+    /// Pure resolution behind `active_node` (unit-tested): when the
+    /// list was the last-active pane, its selection (possibly none)
+    /// decides — no fallback to the tree, so a deselected list can
+    /// never act on a stale or unrelated item. Otherwise the tree's
+    /// selected category is the target.
+    fn resolve_active_node(
+        focus_list: bool,
+        list_row: Option<EditorRow>,
+        tree_cat: Option<i64>,
+    ) -> Option<(NodeKind, i64)> {
+        if focus_list {
+            return list_row.map(|r| (r.kind, r.id));
+        }
+        tree_cat.map(|id| (NodeKind::Category, id))
+    }
+
     /// Node acted on by Edit/Delete/Move/Reorder: the list selection when
     /// the list has focus, otherwise the tree's selected category.
     fn active_node(&self) -> Option<(NodeKind, i64)> {
+        let list_row = self.list_selected_row();
+        let tree_cat = self.tree_selected_category();
         crate::dbglog::log(&format!(
             "active_node focus_list={} list_row={:?} tree_cat={:?}",
-            self.editor_focus_list,
-            self.list_selected_row(),
-            self.tree_selected_category()
+            self.editor_focus_list, list_row, tree_cat
         ));
-        if self.editor_focus_list
-            && let Some(row) = self.list_selected_row()
-        {
-            return Some((row.kind, row.id));
-        }
-        self.tree_selected_category()
-            .map(|id| (NodeKind::Category, id))
+        Self::resolve_active_node(self.editor_focus_list, list_row, tree_cat)
     }
 
     // --- operations ------------------------------------------------------------
@@ -1230,7 +1284,13 @@ impl App {
             return;
         };
         match self.db.swap_with_neighbor(kind, id, up) {
-            Ok(true) => self.refresh_editor(Some("Reordered — all changes saved".into())),
+            Ok(true) => {
+                self.refresh_editor(Some("Reordered — all changes saved".into()));
+                // The rebuild cleared the list selection; restore it
+                // on the moved row so repeated reordering keeps
+                // targeting the same item.
+                self.select_list_row_by_id(kind, id);
+            }
             Ok(false) => self.set_status(if up {
                 "Already at the top."
             } else {
@@ -2502,7 +2562,7 @@ impl App {
                 let dpi = self.editor_dpi();
                 // SAFETY: lparam is a valid MINMAXINFO for the call.
                 let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize.x = scale(820, dpi);
+                info.ptMinTrackSize.x = scale(928, dpi);
                 info.ptMinTrackSize.y = scale(400, dpi);
                 Some(LRESULT(0))
             }
@@ -2548,7 +2608,7 @@ impl App {
                 const NM_CLICK: u32 = 0xFFFF_FFFE; // NM_FIRST(0) - 2
                 if hdr.idFrom == crate::settings::ABOUT_LINK_ID as usize && hdr.code == NM_CLICK {
                     crate::dbglog::log("about link clicked (NM_CLICK)");
-                    let _ = crate::launch::open_url("https://github.com/mcky-hub", hwnd);
+                    let _ = crate::launch::open_url("https://github.com/mcky-hub/TrayStart", hwnd);
                 }
                 Some(LRESULT(0))
             }
@@ -3395,16 +3455,61 @@ mod tests {
     #[test]
     fn layout_scales_with_dpi_and_fits() {
         let at96 = compute_layout(980, 600, 96);
-        assert_eq!(at96.buttons.len(), 8);
+        assert_eq!(at96.buttons.len(), 9);
         assert!(at96.tree.right > at96.tree.left);
         assert_eq!(at96.list.right, 980 - 10);
         assert_eq!(at96.status.bottom, 600 - 10);
         let at192 = compute_layout(1960, 1200, 192);
         assert_eq!(at192.list.right, 1960 - 20);
         assert!(at192.tree.right - at192.tree.left > at96.tree.right - at96.tree.left);
-        // Buttons stay inside the client width at minimum window size.
-        let small = compute_layout(800, 400, 96);
-        assert!(small.buttons.last().unwrap().right <= 800);
+        // Buttons stay inside the client width at minimum window size (928).
+        let small = compute_layout(928, 400, 96);
+        assert!(small.buttons.last().unwrap().right <= 928);
+    }
+
+    #[test]
+    fn resolve_active_node_respects_last_active_pane() {
+        let row = EditorRow {
+            kind: NodeKind::Shortcut,
+            id: 7,
+        };
+        // List last-active with a selection: list wins over tree.
+        assert_eq!(
+            App::resolve_active_node(true, Some(row), Some(3)),
+            Some((NodeKind::Shortcut, 7))
+        );
+        // List last-active, nothing selected there: NONE (no stale
+        // or tree fallback) — callers prompt to select something.
+        assert_eq!(App::resolve_active_node(true, None, Some(3)), None);
+        // Tree last-active: tree category wins even if a list row
+        // happens to be marked.
+        assert_eq!(
+            App::resolve_active_node(false, Some(row), Some(3)),
+            Some((NodeKind::Category, 3))
+        );
+        assert_eq!(App::resolve_active_node(false, None, None), None);
+    }
+
+    #[test]
+    fn find_row_index_matches_kind_and_id() {
+        let rows = vec![
+            EditorRow {
+                kind: NodeKind::Shortcut,
+                id: 1,
+            },
+            EditorRow {
+                kind: NodeKind::Category,
+                id: 1,
+            },
+            EditorRow {
+                kind: NodeKind::Shortcut,
+                id: 2,
+            },
+        ];
+        assert_eq!(App::find_row_index(&rows, NodeKind::Category, 1), Some(1));
+        assert_eq!(App::find_row_index(&rows, NodeKind::Shortcut, 2), Some(2));
+        assert_eq!(App::find_row_index(&rows, NodeKind::Shortcut, 9), None);
+        assert_eq!(App::find_row_index(&[], NodeKind::Shortcut, 1), None);
     }
 
     #[test]
