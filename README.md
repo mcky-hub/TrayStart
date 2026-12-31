@@ -1,15 +1,12 @@
 # ↑ TrayStart
 
+![Shortcut Editor](docs/images/editor.png)
 **Your apps, one click from the system tray.**
 
 TrayStart is a lightweight native Windows 11 system-tray application launcher
 with cascading category menus — written in Rust against raw Win32/COM, no
 frameworks, no web views, no installer. Run the single portable exe, click the
 tray icon, pick your app. Done.
-
-(App was inspired from Michael Uno's Quick Pop Menu @ https://en.michaeluno.jp/quick-pop-menu/)
-
-![Shortcut Editor](docs/images/editor.png)
 
 ## Features
 
@@ -34,12 +31,13 @@ tray icon, pick your app. Done.
 - **Privacy:** no telemetry, no analytics, no network connections. The only
   outbound action in the app is clicking the GitHub link in About.
 
-## Download & run
+## Download & Run
 
-1. Grab `TrayStart.exe` from [`dist/`](dist/) in this repo (or from a
-   [GitHub Release](../../releases)).
-2. Run it. That's the install. It sits in your system tray; left-click for
-   the launcher, right-click for the Editor / Settings / About / Exit.
+[Download the latest version of TrayStart](https://github.com/mcky-hub/TrayStart/releases/latest)
+
+1. Download `TrayStart.exe`.
+2. Optionally verify its SHA-256 checksum.
+3. Run the executable. No installation required.
 
 Windows 11, 64-bit. No administrator rights, no VC++ redistributable (static
 CRT — inbox system DLLs only).
@@ -83,6 +81,13 @@ cargo build --release
 The release binary statically links the CRT (`.cargo/config.toml`), so the
 resulting exe runs anywhere with no redistributable. `PROJECT.md` is the
 full design/decision log behind the app.
+
+## Acknowledgements
+
+TrayStart was inspired by [Quick Pop Menu](https://en.michaeluno.jp/quick-pop-menu/), a lightweight Windows application launcher created by Michael Uno.
+Having used and appreciated Quick Pop Menu, I wanted to create a modern, lightweight alternative for Windows 11, with an emphasis on reliable single-click launching, native performance and ease of use.
+My sincere thanks to Michael Uno for creating the original application that inspired this project.
+TrayStart is an independently developed, open-source project and is not affiliated with or endorsed by Michael Uno.
 
 ## License
 
