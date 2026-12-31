@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,619,392 bytes
-  (2.50 MB, static CRT, v1.0.10), SHA-256
-  `14342FDBE4074A849E5600F8FED5F1D2B377C0A2AE39DBC3CD44334739298661`.
+- `cargo build --release` — pass; final exe 2,626,048 bytes
+  (2.50 MB, static CRT, v1.0.11), SHA-256
+  `7911AB577520456974E498DFA0F29FC4A0B059B9836C1A59B6F34A78ED3F60B0`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -714,6 +714,28 @@ v1.0.10. No further code changes, builds, or releases planned.
 Standing rules remain: portable `dist\` exe only, no
 installer, ever.
 
+v1.0.11 (2026-12-31, user-reported cold-boot bug): after a
+fresh Windows reboot with autostart, the first tray click
+showed nothing, the second showed a blank menu (chevrons
+only), the third was normal; relaunching the app cleared it.
+Fixes (diagnostic-first): (1) unconditional first-three-popups
+diagnostics (font/theme/icon validity, SetForegroundWindow
+result, TrackPopupMenuEx result+timing) to %TEMP% log even
+without TRAYSTART_DEBUG; (2) startup pre-warm — menu font,
+theme, and every item icon are built once under the "Loading"
+popup before "ready", so the first real popup pays no cold
+extraction cost; (3) if TrackPopupMenuEx returns 0 within
+100ms (cold foreground failure, cannot be a human dismiss),
+re-foreground and retry once; (4) menu-font stock fallback is
+no longer cached as valid for the DPI (retried next popup).
+Local cold-launch simulation: prewarm completed in 86ms with
+font valid, theme live, 0 invalid icons. The reboot scenario
+itself remains the user's final check (send the %TEMP% log
+lines if it recurs). 51/51 tests. Built via temp
+`CARGO_TARGET_DIR`; portable `dist\` exe only, no installer
+(standing instruction). Note: unfreezes v1.0.10 freeze for
+this bugfix only; Phase B remains declined.
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -753,7 +775,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.10): .\dist\TrayStart.exe
+# Release copy (v1.0.11): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).

@@ -348,6 +348,43 @@ pub fn run() -> Result<()> {
         "startup tray ready in {} ms",
         started.elapsed().as_millis()
     ));
+    // Pre-warm popup caches (menu font/theme + every item icon) so
+    // the first real popup after a cold boot does not pay cold
+    // extraction costs mid-click. Runs under the startup popup's
+    // "Loading..." phase; failures are non-fatal.
+    {
+        // SAFETY: app_ptr is the live App.
+        let app_mut = unsafe { &mut *app_ptr };
+        app_mut.ensure_menu_font();
+        app_mut.ensure_menu_theme();
+        let prewarm_dpi = app_mut.dpi;
+        let icon_logical = app_mut.launcher_icon_logical();
+        match app_mut.load_tree() {
+            Ok(tree) => {
+                let mut records: Vec<Box<crate::launcher::ItemRecord>> = Vec::new();
+                let mut actions: HashMap<u32, PathBuf> = HashMap::new();
+                match build_menu(
+                    &tree,
+                    &mut app_mut.icons,
+                    &app_mut.windows_dir,
+                    prewarm_dpi,
+                    icon_logical,
+                    &mut records,
+                    &mut actions,
+                ) {
+                    Ok(built) => built.destroy_all(),
+                    Err(e) => {
+                        crate::dbglog::log(&format!("popup prewarm build failed (continuing): {e}"))
+                    }
+                }
+            }
+            Err(e) => crate::dbglog::log(&format!("popup prewarm load failed (continuing): {e}")),
+        }
+        crate::dbglog::log_always(&format!(
+            "popup prewarm done at {} ms",
+            started.elapsed().as_millis()
+        ));
+    }
     startup_popup_ready(startup_popup);
     if !added.as_bool() {
         if !startup_popup.is_invalid() {
@@ -802,7 +839,9 @@ impl App {
         }
         self.menu_font = HFONT(unsafe { GetStockObject(SYSTEM_FONT) }.0);
         self.menu_font_owned = false;
-        self.menu_font_dpi = self.dpi;
+        // Deliberately do NOT cache the DPI: if font creation failed
+        // transiently (e.g. cold boot), retry on the next popup
+        // instead of pinning the fallback for the whole session.
         self.menu_font
     }
 
@@ -923,9 +962,39 @@ impl App {
         ));
 
         let (x, y, flags) = self.popup_placement();
+        // First-popups diagnostics (cold-boot blank-menu reports):
+        // logged unconditionally for the first few popups so a
+        // post-reboot autostart instance leaves evidence even
+        // without TRAYSTART_DEBUG set.
+        static POPUP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let popup_n = POPUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let diag = popup_n <= 3;
+        if diag {
+            let font = self.ensure_menu_font();
+            let theme = self.ensure_menu_theme();
+            let invalid_icons = self
+                .current_records
+                .iter()
+                .filter(|r| r.icon.is_invalid())
+                .count();
+            crate::dbglog::log_always(&format!(
+                "popup#{popup_n} pre-present dpi={} font_invalid={} theme={:#x} records={} icons_invalid={invalid_icons} built_ms={}",
+                self.dpi,
+                font.is_invalid(),
+                theme.0,
+                self.current_records.len(),
+                build_started.elapsed().as_millis()
+            ));
+        }
         // Tray-menu idiom: foreground the owner so the popup dismisses
         // correctly on outside clicks.
-        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        let fg_ok = unsafe { SetForegroundWindow(self.hwnd) };
+        if diag {
+            crate::dbglog::log_always(&format!(
+                "popup#{popup_n} SetForegroundWindow -> {}",
+                fg_ok.as_bool()
+            ));
+        }
         // Construction-vs-presentation split: everything before the
         // TrackPopupMenuEx call is the visible-popup latency budget
         // (the call itself makes the menu visible immediately after).
@@ -935,14 +1004,40 @@ impl App {
         ));
         // SAFETY: root is a live popup menu; records/actions outlive the call.
         self.launcher_open = true;
-        let ret =
+        let track_started = std::time::Instant::now();
+        let mut ret =
             unsafe { TrackPopupMenuEx(built.root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None) };
+        // Cold-boot first-click failure: TrackPopupMenuEx can return
+        // instantly without showing (foreground acquisition not yet
+        // effective). A human dismiss (Esc/outside click) takes far
+        // longer, so an instant 0 is safe to retry once, re-foregrounding
+        // first. This also warms caches for the retry's draw pass.
+        if ret.0 == 0 && track_started.elapsed() < std::time::Duration::from_millis(100) {
+            if diag {
+                crate::dbglog::log_always(&format!(
+                    "popup#{popup_n} TrackPopupMenuEx instant-fail ({} ms), retrying once",
+                    track_started.elapsed().as_millis()
+                ));
+            }
+            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+            ret = unsafe {
+                TrackPopupMenuEx(built.root, flags | TPM_RETURNCMD.0, x, y, self.hwnd, None)
+            };
+        }
         self.launcher_open = false;
         crate::dbglog::log(&format!(
             "launcher TrackPopupMenuEx -> {} gle={:?}",
             ret.0,
             unsafe { GetLastError() }
         ));
+        if diag {
+            crate::dbglog::log_always(&format!(
+                "popup#{popup_n} TrackPopupMenuEx -> {} gle={:?} after {} ms",
+                ret.0,
+                unsafe { GetLastError() },
+                track_started.elapsed().as_millis()
+            ));
+        }
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
         // Destroy every created menu (children first): destroying only
         // the root leaked the submenus (~5 handles per popup).

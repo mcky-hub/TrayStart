@@ -16,10 +16,7 @@ pub fn is_enabled() -> bool {
     enabled()
 }
 
-pub fn log(message: &str) {
-    if !enabled() {
-        return;
-    }
+fn write_line(message: &str) {
     let path = std::env::temp_dir().join("traystart-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -29,6 +26,19 @@ pub fn log(message: &str) {
         let _ = writeln!(f, "{message}");
         let _ = f.flush();
     }
+}
+
+pub fn log(message: &str) {
+    if !enabled() {
+        return;
+    }
+    write_line(message);
+}
+
+/// Unconditional variant for rare, high-value diagnostics (first
+/// launcher popups after a cold boot). Same local-only destination.
+pub fn log_always(message: &str) {
+    write_line(message);
 }
 
 /// Value of `TRAYSTART_DEBUG_SHOW` (`launcher` / `tray`), for reproduction.
