@@ -5,3 +5,6 @@
 /Games Folder/
 
 # Note: Cargo.lock is intentionally committed for reproducible builds.
+
+# Local release upload bundle
+/TrayStart-*.zip
