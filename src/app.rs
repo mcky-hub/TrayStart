@@ -666,8 +666,41 @@ fn show_startup_popup(text: &str) -> HWND {
     // SAFETY: popup is a valid created window.
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(popup, SW_SHOWNOACTIVATE);
+        // Force an immediate synchronous paint: startup continues
+        // on this thread before the message loop runs, so queued
+        // WM_PAINTs would otherwise wait and the card would sit
+        // blank (unpainted) during the loading phase after a cold
+        // boot. RedrawWindow+RDW_UPDATENOW paints now (incl.
+        // children), no message pumping required.
+        force_paint_now(popup);
     }
     popup
+}
+
+/// Synchronously paint a window (and children) now, without
+/// pumping the message queue. `UpdateWindow` has no generated
+/// binding in windows 0.101, so this uses the documented
+/// `RedrawWindow` + `RDW_UPDATENOW` equivalent.
+fn force_paint_now(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, REDRAW_WINDOW_FLAGS,
+        RedrawWindow,
+    };
+    // SAFETY: hwnd is a live window owned by this process.
+    let ok = unsafe {
+        RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            REDRAW_WINDOW_FLAGS(
+                RDW_INVALIDATE.0 | RDW_ERASE.0 | RDW_UPDATENOW.0 | RDW_ALLCHILDREN.0,
+            ),
+        )
+    };
+    crate::dbglog::log(&format!(
+        "force_paint_now hwnd={hwnd:?} -> {}",
+        ok.as_bool()
+    ));
 }
 
 /// Swap the startup popup to its ready state and arm the
@@ -682,6 +715,9 @@ fn startup_popup_ready(popup: HWND) {
         // SAFETY: valid child control, NUL-terminated text.
         unsafe {
             let _ = SetWindowTextW(child, PCWSTR(wide.as_ptr()));
+            // Paint the swap synchronously (message loop may not
+            // have started yet — see show_startup_popup).
+            force_paint_now(popup);
         }
     }
     // SAFETY: valid popup window on this thread.

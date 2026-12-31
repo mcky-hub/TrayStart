@@ -431,9 +431,9 @@ production-readiness audit and release:
 - `cargo audit` — installed (user-approved) and run:
   **no vulnerabilities** across 34 locked crates (1,691 advisories
   loaded).
-- `cargo build --release` — pass; final exe 2,626,048 bytes
-  (2.50 MB, static CRT, v1.0.11), SHA-256
-  `7911AB577520456974E498DFA0F29FC4A0B059B9836C1A59B6F34A78ED3F60B0`.
+- `cargo build --release` — pass; final exe 2,626,560 bytes
+  (2.50 MB, static CRT, v1.0.12), SHA-256
+  `20EE66AC3686C0A914A3A91562865AFEFDD6C34ABC05B69D2DBC42240B8F898A`.
   Identical copy at `dist\TrayStart.exe` (hash-verified match).
   `dumpbin /dependents` shows only inbox system DLLs
   (kernel32/user32/gdi32/shell32/uxtheme/comctl32/ole32/comdlg32/
@@ -736,6 +736,24 @@ lines if it recurs). 51/51 tests. Built via temp
 (standing instruction). Note: unfreezes v1.0.10 freeze for
 this bugfix only; Phase B remains declined.
 
+v1.0.12 (2026-12-31, user-reported): the startup popup showed
+as a blank white card during the loading phase after a cold
+boot — the popup is shown before the message loop starts, so
+its WM_PAINT sat queued while startup ran synchronously,
+leaving the window unpainted until the loop began (at which
+point "TrayStart is ready" appeared correctly). Fix: force a
+synchronous paint via RedrawWindow(RDW_INVALIDATE|RDW_ERASE|
+RDW_UPDATENOW|RDW_ALLCHILDREN) after showing the popup and
+after the ready-text swap (UpdateWindow has no generated
+binding in windows 0.101). Verified locally: both paint calls
+return true during startup (debug log); on-screen capture is
+occluded by the harness chat window, so the painted Loading
+state itself is confirmed by API result + window enumeration
+rather than screenshot. 51/51 tests. Built via temp
+`CARGO_TARGET_DIR`; portable `dist\` exe only, no installer
+(standing instruction). (v1.0.11 build line superseded; the
+freeze exception for the cold-boot bugfix continues.)
+
 Not yet verified by the agent (requires human eyes on the desktop) —
 see manual instructions in the Phase 1 report: visual match to the
 reference screenshot, icon sharpness, submenu hover/click behaviour,
@@ -775,7 +793,7 @@ Explorer-restart recovery, repeated open/close resource growth.
 ```powershell
 cargo build --release
 .\target\release\traystart.exe   # appears in the system tray; no window
-# Release copy (v1.0.11): .\dist\TrayStart.exe
+# Release copy (v1.0.12): .\dist\TrayStart.exe
 ```
 
 Deploy: copy the exe anywhere (no installer, no admin needed).
